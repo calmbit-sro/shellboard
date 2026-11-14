@@ -379,11 +379,13 @@ function App() {
     })();
   }, []);
 
-  // Update check — fires once per launch, ~5s after boot, only when the
-  // user opted in. Result lands in the store; StatusBar reads it.
+  // Update check — fires ~5s after boot and then every few hours (the app
+  // tends to stay open for days, so a launch-only check misses releases),
+  // only when the user opted in. checkForUpdate's 24h cache caps the actual
+  // GitHub requests. Result lands in the store; StatusBar reads it.
   useEffect(() => {
     if (IS_SCRATCH) return;
-    const handle = setTimeout(() => {
+    const run = () => {
       const s = useAppStore.getState();
       if (!s.settings.checkForUpdatesOnStartup) return;
       void checkForUpdate()
@@ -393,8 +395,13 @@ function App() {
         .catch(() => {
           /* network or parse failure — silent */
         });
-    }, 5000);
-    return () => clearTimeout(handle);
+    };
+    const handle = setTimeout(run, 5000);
+    const interval = setInterval(run, 6 * 60 * 60 * 1000);
+    return () => {
+      clearTimeout(handle);
+      clearInterval(interval);
+    };
   }, []);
 
   useEffect(() => {
