@@ -6,7 +6,6 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   readText as readClipboard,
   writeText as writeClipboard,
@@ -25,6 +24,7 @@ import { addPromptMark, clearPromptMarks } from "../utils/promptMarks";
 import { isActivatingClick } from "../utils/windowActivation";
 import { decodeOsc52 } from "../utils/osc52";
 import { effectiveFontSize } from "../utils/fontSize";
+import { activateTerminalLink } from "../utils/terminalLinks";
 
 const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -73,6 +73,10 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
       ),
       theme: findTheme(initialSettings.terminalTheme).theme,
       scrollback: initialSettings.scrollback,
+      // OSC 8 hyperlinks (Claude Code, gh, ls --hyperlink…). Without this
+      // xterm's default shows a confirm() and then window.open(), which
+      // the Tauri webview ignores — the link never opened.
+      linkHandler: { activate: activateTerminalLink },
     });
     const fit = new FitAddon();
     xterm.loadAddon(fit);
@@ -80,16 +84,9 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
     xterm.loadAddon(search);
     const serialize = new SerializeAddon();
     xterm.loadAddon(serialize);
-    // Clickable URLs — only Cmd (macOS) / Ctrl (others) + click opens in the
-    // system browser. Plain click is a no-op so the user can drag-select a
-    // URL to copy without it being yanked away into the browser.
-    xterm.loadAddon(
-      new WebLinksAddon((event, uri) => {
-        const modifier = IS_MAC ? event.metaKey : event.ctrlKey;
-        if (!modifier) return;
-        void openUrl(uri).catch(() => {});
-      }),
-    );
+    // Clickable plain-text URLs — Cmd (macOS) / Ctrl (others) + click opens
+    // them in the system browser (see activateTerminalLink).
+    xterm.loadAddon(new WebLinksAddon(activateTerminalLink));
     xterm.open(container);
     xtermRef.current = xterm;
     fitRef.current = fit;
