@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.1] — 2026-12-01
+
+Two fixes: links printed by programs like Claude Code now open on
+Cmd/Ctrl+click, and the update check notices new releases while the app
+stays open. Nothing to do on upgrade.
+
+### Fixed
+
+- **Clickable links from terminal programs.** Hyperlinks that programs emit
+  (OSC 8, e.g. from Claude Code) did nothing when clicked. They now open in
+  your browser on Cmd+click (Ctrl+click on Linux/Windows), like plain URLs.
+  Only http, https and mailto links are opened.
+- **Update check while the app stays open.** The check ran only at launch,
+  so a release published while Shellboard was running went unnoticed until
+  the next restart. It now re-checks every 6 hours (if update checks are on).
+
 ## [2.7.0] — 2026-11-07
 
 Linux gets terminal-friendly shortcuts: plain Ctrl+letter goes to the shell
