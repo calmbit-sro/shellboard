@@ -224,6 +224,22 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
     //   Linux/Win: Ctrl+Shift+C copy, Ctrl+Shift+V paste
     // Plain Ctrl+C always sends SIGINT (we don't intercept it).
     xterm.attachCustomKeyEventHandler((e) => {
+      // Shift+Enter: xterm sends a plain \r, indistinguishable from Enter,
+      // so TUIs like Claude Code submit instead of inserting a newline. Send
+      // ESC CR (the same Meta+Enter sequence Claude Code's /terminal-setup
+      // configures in VS Code / Ghostty); zsh inserts a literal newline for
+      // it too. Swallow the keypress as well, so no extra \r slips through.
+      if (
+        e.key === "Enter" &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey
+      ) {
+        if (e.type === "keydown") xterm.input("\x1b\r", true);
+        e.preventDefault();
+        return false;
+      }
       if (e.type !== "keydown") return true;
       const key = e.key.toLowerCase();
       const isCopy = IS_MAC

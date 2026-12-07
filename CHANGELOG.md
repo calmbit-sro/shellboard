@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Shift+Enter inserts a new line.** Shift+Enter was sent as a plain Enter,
+  so programs like Claude Code submitted the message instead of starting a
+  new line. It now sends the newline sequence those programs expect (in zsh
+  it adds a line to the command instead of running it).
+
 ## [2.7.1] — 2026-12-01
 
 Two fixes: links printed by programs like Claude Code now open on
