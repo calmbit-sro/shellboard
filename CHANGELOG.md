@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.2] — 2026-12-10
+
+One fix: Shift+Enter now starts a new line in programs like Claude Code
+instead of submitting. Nothing to do on upgrade.
+
 ### Fixed
 
 - **Shift+Enter inserts a new line.** Shift+Enter was sent as a plain Enter,
