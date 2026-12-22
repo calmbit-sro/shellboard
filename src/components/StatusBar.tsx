@@ -36,7 +36,13 @@ export function StatusBar({ onOpenShortcuts }: StatusBarProps) {
     conflicts: number;
   };
 
-  const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
+  // Tagged with the path it was fetched for, so after a `cd` the previous
+  // repo's branch isn't shown while the new fetch is in flight.
+  const [gitResult, setGitResult] = useState<{
+    path: string;
+    status: GitStatus | null;
+  } | null>(null);
+  const gitStatus = gitResult?.path === cwd ? gitResult.status : null;
   const [version, setVersion] = useState<string | null>(null);
 
   useEffect(() => {
@@ -55,29 +61,56 @@ export function StatusBar({ onOpenShortcuts }: StatusBarProps) {
   }, []);
 
   useEffect(() => {
-    if (!cwd) {
-      setGitStatus(null);
-      return;
-    }
+    if (!cwd) return;
     let cancelled = false;
+    // One git at a time (a slow repo used to pile up overlapping calls), and
+    // none while this window is in the background — refreshed on focus.
+    let inFlight = false;
     async function fetchStatus() {
+      if (inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
       try {
         const s = await invoke<GitStatus | null>("git_status", { path: cwd });
-        if (!cancelled) setGitStatus(s);
+        if (!cancelled) setGitResult({ path: cwd, status: s });
       } catch {
-        if (!cancelled) setGitStatus(null);
+        if (!cancelled) setGitResult({ path: cwd, status: null });
+      } finally {
+        inFlight = false;
       }
     }
+    const pollIfFocused = () => {
+      if (document.hasFocus()) void fetchStatus();
+    };
     void fetchStatus();
-    const timer = setInterval(fetchStatus, 5000);
+    const timer = setInterval(pollIfFocused, 5000);
+    window.addEventListener("focus", fetchStatus);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      window.removeEventListener("focus", fetchStatus);
     };
   }, [cwd]);
 
+  // The real shell (custom path from settings, else the login shell) and
+  // the home dir for the `~` abbreviation — both fixed for the session.
+  const shellPathSetting = useAppStore((s) => s.settings.shellPath);
+  const [defaultShell, setDefaultShell] = useState("");
+  const [home, setHome] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<string>("default_shell_path")
+      .then((p) => !cancelled && setDefaultShell(p))
+      .catch(() => {});
+    void invoke<string>("home_dir")
+      .then((h) => !cancelled && setHome(h))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const hasTerminal = !!(activeTab && cwd);
-  const shellName = inferShell();
+  const shellName = shellBasename(shellPathSetting.trim() || defaultShell);
   const branchLabel = gitStatus?.branch
     ? middleTruncate(gitStatus.branch, 28)
     : null;
@@ -93,7 +126,7 @@ export function StatusBar({ onOpenShortcuts }: StatusBarProps) {
           <span className="status-bar__sep">·</span>
           <span className="status-bar__segment status-bar__cwd" title={cwd}>
             <Folder size={11} className="status-bar__icon" />
-            <span>{abbreviatePath(cwd)}</span>
+            <span>{abbreviatePath(cwd, home)}</span>
           </span>
           {branchLabel && gitStatus && (
             <>
@@ -189,17 +222,20 @@ export function StatusBar({ onOpenShortcuts }: StatusBarProps) {
   );
 }
 
-function inferShell(): string {
-  const ua = navigator.userAgent.toLowerCase();
-  if (ua.includes("mac")) return "zsh";
-  if (ua.includes("windows")) return "pwsh";
-  return "bash";
+/** `/bin/zsh` → `zsh`, `C:\\…\\pwsh.exe` → `pwsh`. */
+function shellBasename(path: string): string {
+  const base = path.split(/[\\/]/).pop() ?? "";
+  return base.replace(/\.exe$/i, "") || "shell";
 }
 
-/** Replace `/Users/<me>` or `/home/<me>` prefix with `~`. */
-function abbreviatePath(path: string): string {
-  const m = /^(?:\/Users\/|\/home\/)[^/]+(\/.*)?$/.exec(path);
-  if (m) return `~${m[1] ?? ""}`;
+/** Replace the user's own home prefix with `~` (not any `/home/<name>`). */
+function abbreviatePath(path: string, home: string): string {
+  const h = home.replace(/[\\/]+$/, "");
+  if (!h) return path;
+  if (path === h) return "~";
+  if (path.startsWith(h + "/") || path.startsWith(h + "\\")) {
+    return `~${path.slice(h.length)}`;
+  }
   return path;
 }
 

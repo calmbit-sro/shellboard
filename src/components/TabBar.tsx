@@ -407,6 +407,8 @@ type TabTitleEditorProps = {
 function TabTitleEditor({ initial, onCommit, onCancel }: TabTitleEditorProps) {
   const [value, setValue] = useState(initial);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  // See GroupHeader: the blur after Enter/Escape must not commit again.
+  const settledRef = useRef(false);
 
   useEffect(() => {
     requestAnimationFrame(() => {
@@ -424,13 +426,17 @@ function TabTitleEditor({ initial, onCommit, onCancel }: TabTitleEditorProps) {
       onKeyDown={(e) => {
         if (e.key === "Enter") {
           e.preventDefault();
+          settledRef.current = true;
           onCommit(value);
         } else if (e.key === "Escape") {
           e.preventDefault();
+          settledRef.current = true;
           onCancel();
         }
       }}
-      onBlur={() => onCommit(value)}
+      onBlur={() => {
+        if (!settledRef.current) onCommit(value);
+      }}
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}

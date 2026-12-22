@@ -48,7 +48,9 @@ Tabs use `react-mosaic-component`. The store stores a `MosaicNode<string>` whose
 
 ### Backend (`src-tauri/src/pty.rs`)
 
-`PtyManager` is a `Mutex<HashMap<String, PtySession>>` registered as Tauri managed state. `spawn_pty` opens a PTY via `native_pty_system()` (ConPTY on Windows, openpty on Unix), spawns the user's shell, and returns a UUID. The reader loop runs on `tokio::task::spawn_blocking` and emits `pty://{id}/data` events with `String::from_utf8_lossy`-decoded chunks; on EOF it emits `pty://{id}/exit` so the frontend tears down the panel.
+`PtyManager` is a `Mutex<HashMap<String, PtySession>>` registered as Tauri managed state. `spawn_pty` opens a PTY via `native_pty_system()` (ConPTY on Windows, openpty on Unix), spawns the user's shell, and returns a UUID. The reader loop runs on `tokio::task::spawn_blocking` and feeds a bounded queue to an emitter task that coalesces `pty://{id}/data` events (`String::from_utf8_lossy`-decoded); on EOF it emits `pty://{id}/exit` so the frontend tears down the panel. Per session there is also a writer thread (`write_to_pty` is a **sync** command that only queues bytes — sync commands run in order, async ones could reorder keystrokes) and a waiter thread that owns the child and reaps it; if the shell exits but EOF doesn't follow within 2 s (a background job holding the terminal), the session is ended anyway. Kill = SIGHUP, 1 s grace, SIGKILL.
+
+**Attach and flow control.** The emitter holds all output (and the exit event) until the frontend calls `attach_pty(id)` after its listeners are up (5 s cap), so a shell's first bytes and a fast-failing shell's exit are no longer lost. `Terminal.tsx` acks processed events with `ack_pty(id, count)` from `xterm.write` callbacks; the emitter pauses at 16 un-acked events (1 s timeout per wait), which through the bounded queue pauses the program writing output. Keep the frontend ack batch below that limit.
 
 OSC 7 cwd tracking (when `autoCwdTracking` is on) writes a shell-specific init file into a per-user dir (`shell_init_dir`: `$XDG_RUNTIME_DIR` or the temp dir, `shellboard-shell-init-<uid>`, 0700, owner-checked — never a shared `/tmp` path) and wires it via `ZDOTDIR` (zsh) / `--rcfile` (bash) / `--init-command` (fish). For zsh, stub `.zshenv`/`.zprofile`/`.zshrc` run the user's own files with `ZDOTDIR` set to theirs (`SHELLBOARD_USER_ZDOTDIR`, following an XDG `~/.zshenv`), and `.zshrc` hands `ZDOTDIR` back before sourcing the user's — so `/etc/zshrc`'s `HISTFILE`, `~/.zlogin` and child `zsh` see the real setup. Don't go back to a single `.zshrc` with a permanent temp `ZDOTDIR`. It only affects newly-spawned shells; existing sessions are untouched. Other shells fall through without injection. Windows is a no-op.
 
@@ -56,7 +58,7 @@ OSC 7 cwd tracking (when `autoCwdTracking` is on) writes a shell-specific init f
 
 ### Tauri command surface
 
-`spawn_pty(cols, rows, cwd?, autoCwdTracking?) → String`, `write_to_pty(id, data)`, `resize_pty(id, cols, rows)`, `kill_pty(id)`, `home_dir() → String`, `git_branch(path) → Option<String>`, `git_status(path) → Option<GitStatus>`. Events: `pty://{id}/data` and `pty://{id}/exit`. Capabilities are declared in `src-tauri/capabilities/default.json`.
+`spawn_pty(cols, rows, cwd?, autoCwdTracking?) → String`, `attach_pty(id)`, `ack_pty(id, count)`, `write_to_pty(id, data)`, `resize_pty(id, cols, rows)`, `kill_pty(id)`, `home_dir() → String`, `default_shell_path() → String`, `is_directory(path) → bool`, `git_branch(path) → Option<String>`, `git_status(path) → Option<GitStatus>`. Events: `pty://{id}/data` and `pty://{id}/exit`. Capabilities are declared in `src-tauri/capabilities/default.json`.
 
 ### Keyboard shortcut convention
 

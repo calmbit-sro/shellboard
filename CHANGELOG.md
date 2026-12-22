@@ -22,6 +22,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Shell integration files are private to each user.** On Linux they lived
   in a shared folder under `/tmp`, where another user on the same machine
   could plant startup files.
+- **A terminal whose shell exits always closes.** A shell that failed at
+  startup, or one that left a background job running, could leave a dead
+  panel behind.
+- **Huge output no longer swamps the app.** Commands like `yes` or `cat` of
+  a big file are paced to what the terminal can draw instead of piling up
+  memory.
+- **Fast typing can't arrive out of order** in the shell.
+- **Custom shell arguments work with shell integration** for bash (e.g.
+  `-i`), and the nushell integration loads the user's `env.nu`.
+- **Agent status shows "waiting" for large edits** — permission requests for
+  big file writes were rejected as too large.
+- **Status bar shows the real shell and only abbreviates your own home
+  folder**, and no longer shows the previous repository's branch after `cd`.
+- **Smaller fixes:** dropping a file (not a folder) on the sidebar no longer
+  creates a broken project; removing a group from the command palette asks
+  first; Escape while renaming a group or tab no longer saves the edit; the
+  Ctrl+Tab switcher closes when the window loses focus; Enter in global
+  search uses what was typed, not the previous results; a release candidate
+  is offered the final release; turning off update checks hides the update
+  badge; notifications allowed later in system settings work without a
+  restart.
 
 ## [2.7.2] — 2026-12-10
 

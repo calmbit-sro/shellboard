@@ -1,35 +1,121 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::agent_status;
 
+/// How long the emitter holds a new PTY's output waiting for `attach_pty`.
+/// Bounded so a panel that never mounts can't block its shell forever.
+const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Output batches (each ≤ 64 KB) the frontend may have un-acked before the
+/// emitter pauses — and with it, through the bounded read queue, the reader
+/// and finally the program writing to the terminal.
+const MAX_UNACKED_BATCHES: usize = 16;
+/// A paused emitter resumes anyway after this long without an ack, so a
+/// frontend that stopped acking (unmounted panel) only slows a PTY down.
+const ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Raw reads (≤ 8 KB each) queued between the reader and the emitter.
+const READ_QUEUE_CHUNKS: usize = 64;
+/// After the shell exits, how long to wait for the reader's EOF before
+/// ending the panel anyway (a background job can keep the terminal open).
+const EOF_AFTER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Per-session handshake and flow control between the emitter and the
+/// frontend (`attach_pty` / `ack_pty`).
+#[derive(Default)]
+struct Flow {
+    is_attached: AtomicBool,
+    attached: tokio::sync::Notify,
+    unacked: AtomicUsize,
+    acked: tokio::sync::Notify,
+}
+
+/// Emits `pty://{id}/exit` at most once — the reader's EOF and the child
+/// waiter can both decide the session is over.
+struct ExitOnce {
+    fired: AtomicBool,
+    app: AppHandle,
+    event: String,
+}
+
+impl ExitOnce {
+    fn fire(&self) {
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            let _ = self.app.emit(&self.event, ());
+        }
+    }
+}
+
 pub struct PtySession {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Input for the session's writer thread. One thread per session keeps
+    /// keystrokes in order and a stuck write off the shared blocking pool.
+    input: std::sync::mpsc::Sender<Vec<u8>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// Set by the waiter thread once it has reaped the shell. Checked under
+    /// the lock before a SIGKILL, so we never signal a reused pid.
+    exited: Arc<Mutex<bool>>,
+    flow: Arc<Flow>,
     // OS pid of the spawned shell, captured once at spawn. Immutable for the
     // session's life, so the running-apps poll can read it under the sessions
-    // lock without contending with the reader/kill on the `child` mutex.
+    // lock without contending with the reader/kill.
     shell_pid: Option<u32>,
 }
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        // Kill (no-op if already exited) and reap the child so it never
-        // lingers as a zombie holding one of the finite PTY slots (macOS caps
-        // ptmx at kern.tty.ptmx_max = 511). Both calls can block on process
-        // teardown, so sessions must be dropped off the async worker pool.
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+        // Can block for up to the SIGHUP grace, so sessions must be dropped
+        // off the async worker pool. Reaping is the waiter thread's job, so
+        // the shell never lingers as a zombie holding one of the finite PTY
+        // slots (macOS caps ptmx at kern.tty.ptmx_max = 511).
+        terminate_child(&self.killer, &self.exited, self.shell_pid);
+    }
+}
+
+fn has_exited(exited: &Mutex<bool>) -> bool {
+    exited.lock().map(|e| *e).unwrap_or(true)
+}
+
+/// SIGHUP the shell (what a terminal closing does), give it a moment, then
+/// SIGKILL — the same escalation portable-pty's `Child::kill` does, which
+/// its split-out killer doesn't. On Windows the killer terminates outright.
+fn terminate_child(
+    killer: &Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    exited: &Mutex<bool>,
+    shell_pid: Option<u32>,
+) {
+    if has_exited(exited) {
+        return;
+    }
+    if let Ok(mut k) = killer.lock() {
+        let _ = k.kill();
+    }
+    #[cfg(unix)]
+    {
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if has_exited(exited) {
+                return;
+            }
+        }
+        if let (Ok(guard), Some(pid)) = (exited.lock(), shell_pid)
+            && !*guard
+        {
+            // SAFETY: plain signal send; the pid is still our unreaped child
+            // because `exited` is false under the lock.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
         }
     }
+    #[cfg(not(unix))]
+    let _ = shell_pid;
 }
 
 #[derive(Default)]
@@ -238,6 +324,24 @@ fn write_init_file(path: &std::path::Path, body: &str) -> std::io::Result<()> {
     })
 }
 
+/// The user's nushell env.nu, where nushell itself would look: under
+/// `$XDG_CONFIG_HOME`, else `~/.config` (Linux, and newer macOS setups), else
+/// `~/Library/Application Support` (nushell's macOS default).
+#[cfg(not(windows))]
+fn nu_user_env_file() -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(xdg).join("nushell/env.nu"));
+    }
+    candidates.push(home.join(".config/nushell/env.nu"));
+    candidates.push(home.join("Library/Application Support/nushell/env.nu"));
+    candidates
+        .into_iter()
+        // A path containing the raw-string terminator can't be quoted safely.
+        .find(|p| p.is_file() && !p.to_string_lossy().contains("'#"))
+}
+
 /// When shell integration is on, write a shell-specific init file into a
 /// per-user dir (`shell_init_dir`) and wire it into the spawned shell:
 ///   zsh  → ZDOTDIR  (stub .zshenv/.zprofile/.zshrc that run the user's own
@@ -435,11 +539,14 @@ fi
             // Syntax targets nushell 0.90+; older versions may reject the
             // string interpolation or upsert pattern. Best-effort.
             let env_file = tmp.join("shellboard-env.nu");
-            let body = r#"# Shellboard OSC 7 tracking for nushell.
-# We loaded via --env-config, so source the user's env.nu manually first.
-let user_env = ("~/.config/nushell/env.nu" | path expand)
-if ($user_env | path exists) { source $user_env }
-
+            // `source` needs a path known at parse time (a `let` variable is
+            // rejected, which made the whole file fail), and the file must
+            // exist — so resolve the user's env.nu here and write it in as a
+            // literal, or leave the line out.
+            let source_line = nu_user_env_file()
+                .map(|p| format!("source r#'{}'#\n", p.display()))
+                .unwrap_or_default();
+            let body_tail = r#"
 # Install OSC 7 hook on PWD change. Replaces any existing PWD hooks.
 $env.config = ($env.config? | default {})
 $env.config.hooks = ($env.config.hooks? | default {})
@@ -464,7 +571,12 @@ $env.config.hooks.pre_execution = ($env.config.hooks.pre_execution? | default []
     print -n $"(char esc)]133;C(char esc)\\"
 }]
 "#;
-            if write_init_file(&env_file, body).is_err() {
+            let body = format!(
+                "# Shellboard OSC 7 tracking for nushell.\n\
+                 # Loaded via --env-config, so the user's env.nu is sourced here.\n\
+                 {source_line}{body_tail}"
+            );
+            if write_init_file(&env_file, &body).is_err() {
                 return (Vec::new(), Vec::new());
             }
             (
@@ -477,6 +589,42 @@ $env.config.hooks.pre_execution = ($env.config.hooks.pre_execution? | default []
         }
         _ => (Vec::new(), Vec::new()),
     }
+}
+
+/// The shell spawned when settings don't name one.
+fn resolve_default_shell() -> String {
+    #[cfg(windows)]
+    {
+        ["pwsh.exe", "powershell.exe", "cmd.exe"]
+            .into_iter()
+            .find(|c| which::which(c).is_ok())
+            .unwrap_or("cmd.exe")
+            .to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string())
+    }
+}
+
+/// Path of the default shell, for the status bar (it used to guess from the
+/// user agent: "bash" for every Linux user, "zsh" for every Mac). Async: the
+/// Windows lookup walks PATH.
+#[tauri::command]
+pub async fn default_shell_path() -> String {
+    resolve_default_shell()
+}
+
+/// Whether `path` is a directory — dropped paths must be folders to become
+/// projects. Async: a stat on a network mount can stall.
+#[tauri::command]
+pub async fn is_directory(path: String) -> bool {
+    tokio::task::spawn_blocking(move || std::path::Path::new(&path).is_dir())
+        .await
+        .unwrap_or(false)
 }
 
 fn default_shell(
@@ -493,11 +641,7 @@ fn default_shell(
         let exe = if let Some(p) = shell_override.as_ref().filter(|s| !s.trim().is_empty()) {
             p.clone()
         } else {
-            ["pwsh.exe", "powershell.exe", "cmd.exe"]
-                .into_iter()
-                .find(|c| which::which(c).is_ok())
-                .unwrap_or("cmd.exe")
-                .to_string()
+            resolve_default_shell()
         };
         let mut c = CommandBuilder::new(exe);
         if let Some(args) = &shell_args {
@@ -511,10 +655,21 @@ fn default_shell(
     let mut cmd = {
         let shell = shell_override
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
-            });
+            .unwrap_or_else(resolve_default_shell);
         let mut c = CommandBuilder::new(&shell);
+
+        // Integration args go first: bash only accepts long options such as
+        // `--rcfile` before single-letter ones, so after a user's `-i` they
+        // were rejected or ignored.
+        if auto_cwd_tracking {
+            let (args, envs) = osc7_wiring(&shell);
+            for a in args {
+                c.arg(a);
+            }
+            for (k, v) in envs {
+                c.env(k, v);
+            }
+        }
 
         // If the user provided explicit shell args, they own argv entirely
         // (we don't auto-add `-l`). Otherwise default to login mode for
@@ -536,16 +691,6 @@ fn default_shell(
             };
             if use_login {
                 c.arg("-l");
-            }
-        }
-
-        if auto_cwd_tracking {
-            let (args, envs) = osc7_wiring(&shell);
-            for a in args {
-                c.arg(a);
-            }
-            for (k, v) in envs {
-                c.env(k, v);
             }
         }
         c
@@ -798,52 +943,123 @@ pub async fn spawn_pty(
         shell_args,
         &id,
     );
-    let child = pair
+    let mut child = pair
         .slave
         .spawn_command(cmd)
         .map_err(|e| format!("spawn_command failed: {e}"))?;
-    // Snapshot the shell pid now, before `child` is moved into the session
-    // mutex — the running-apps detector walks descendants of this pid.
+    // Snapshot the shell pid now — the running-apps detector walks
+    // descendants of this pid.
     let shell_pid = child.process_id();
+    let killer = Mutex::new(child.clone_killer());
+    let exited = Arc::new(Mutex::new(false));
 
     // Drop the slave so the child is the only holder of the slave fd;
     // otherwise the reader won't see EOF when the child exits.
     drop(pair.slave);
 
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| format!("take_writer failed: {e}"))?;
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| format!("try_clone_reader failed: {e}"))?;
+    // A dedicated thread owns the child and reaps it the moment it exits —
+    // even if the reader never sees EOF (see below), and on every error path
+    // from here on, so nothing is left as a zombie.
+    let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let exited = exited.clone();
+        std::thread::Builder::new()
+            .name("pty-wait".into())
+            .spawn(move || {
+                let _ = child.wait();
+                if let Ok(mut e) = exited.lock() {
+                    *e = true;
+                }
+                let _ = exit_tx.send(());
+            })
+            .map_err(|e| format!("spawn waiter failed: {e}"))?;
+    }
+    let fail = |msg: String| {
+        terminate_child(&killer, &exited, shell_pid);
+        msg
+    };
+
+    let writer = match pair.master.take_writer() {
+        Ok(w) => w,
+        Err(e) => return Err(fail(format!("take_writer failed: {e}"))),
+    };
+    let reader = match pair.master.try_clone_reader() {
+        Ok(r) => r,
+        Err(e) => return Err(fail(format!("try_clone_reader failed: {e}"))),
+    };
+
+    let (input, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let writer_thread = std::thread::Builder::new()
+        .name("pty-write".into())
+        .spawn(move || {
+            let mut writer = writer;
+            // Ends when the session (the only Sender) is dropped, or the PTY
+            // stops accepting input.
+            while let Ok(data) = input_rx.recv() {
+                if writer.write_all(&data).and_then(|()| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+    if let Err(e) = writer_thread {
+        return Err(fail(format!("spawn writer failed: {e}")));
+    }
 
     let data_event = format!("pty://{id}/data");
-    let exit_event = format!("pty://{id}/exit");
+    let exit = Arc::new(ExitOnce {
+        fired: AtomicBool::new(false),
+        app: app.clone(),
+        event: format!("pty://{id}/exit"),
+    });
+    let flow = Arc::new(Flow::default());
 
     let session = PtySession {
-        writer: Arc::new(Mutex::new(writer)),
+        input,
         master: Arc::new(Mutex::new(pair.master)),
-        child: Arc::new(Mutex::new(child)),
+        killer,
+        exited,
+        flow: flow.clone(),
         shell_pid,
     };
 
-    state
-        .sessions
-        .lock()
-        .map_err(|e| format!("lock poisoned: {e}"))?
-        .insert(id.clone(), session);
+    // Insert, or hand the session back if the map is poisoned. The guard
+    // must be gone before any await (it isn't Send).
+    let rejected = match state.sessions.lock() {
+        Ok(mut sessions) => {
+            sessions.insert(id.clone(), session);
+            None
+        }
+        Err(e) => Some((format!("lock poisoned: {e}"), session)),
+    };
+    if let Some((msg, session)) = rejected {
+        // Dropping the session terminates the shell (blocking — keep it off
+        // the async workers).
+        let _ = tokio::task::spawn_blocking(move || drop(session)).await;
+        return Err(msg);
+    }
 
     // Reader is blocking I/O — run on a dedicated blocking task. It forwards
     // raw bytes to an async emitter task that coalesces bursts into fewer,
     // larger `data` events: under heavy output (builds, `cat` of a big file)
     // one event per 8 KB read floods the IPC bridge with per-event JSON
-    // serialization the frontend can't keep up with.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // serialization the frontend can't keep up with. The queue is bounded:
+    // when the emitter waits for the frontend (attach, acks), the reader
+    // blocks, the kernel buffer fills, and the program writing output is
+    // paused instead of memory growing without limit.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(READ_QUEUE_CHUNKS);
 
     let app_for_emitter = app.clone();
+    let exit_for_emitter = exit.clone();
+    let flow_for_emitter = flow.clone();
     tauri::async_runtime::spawn(async move {
+        let flow = flow_for_emitter;
+        // Hold everything until the frontend has its listeners up
+        // (attach_pty): output and the exit event emitted before that went
+        // to nobody — a shell failing at startup left a dead panel, and the
+        // shell's first escape sequences were lost.
+        if !flow.is_attached.load(Ordering::SeqCst) {
+            let _ = tokio::time::timeout(ATTACH_TIMEOUT, flow.attached.notified()).await;
+        }
         // Cap a coalesced batch so a single event payload stays bounded.
         const MAX_BATCH: usize = 64 * 1024;
         // Carries 0–3 trailing bytes that look like the start of an
@@ -877,6 +1093,17 @@ pub async fn spawn_pty(
                 // which stops the read loop and reaps the session.
                 return;
             }
+            // Flow control: wait while the frontend is too far behind
+            // (xterm parsing slower than the program writes).
+            flow.unacked.fetch_add(1, Ordering::SeqCst);
+            while flow.unacked.load(Ordering::SeqCst) >= MAX_UNACKED_BATCHES {
+                if tokio::time::timeout(ACK_TIMEOUT, flow.acked.notified())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
         // Channel closed — the reader hit EOF. Flush whatever's still
         // buffered (an incomplete sequence will never complete now, so let
@@ -886,7 +1113,7 @@ pub async fn spawn_pty(
             let data = String::from_utf8_lossy(&pending).to_string();
             let _ = app_for_emitter.emit(&data_event, PtyDataPayload { data });
         }
-        let _ = app_for_emitter.emit(&exit_event, ());
+        exit_for_emitter.fire();
     });
 
     let app_for_reader = app.clone();
@@ -898,7 +1125,7 @@ pub async fn spawn_pty(
             match reader.read(&mut buf) {
                 Ok(0) => break, // EOF, child exited
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
                         break; // emitter gone (webview closed)
                     }
                 }
@@ -911,48 +1138,116 @@ pub async fn spawn_pty(
         // kill_pty round-trip — if the exit event is missed (webview gone,
         // listener already torn down) the session would otherwise leak its
         // PTY slot forever. kill_pty on the removed id stays a no-op Ok.
-        // We're on a blocking thread, so dropping (kill + wait) here is fine.
-        // try_state: during process teardown managed state may already be
-        // gone, and state() would panic this task.
-        let session = app_for_reader.try_state::<PtyManager>().and_then(|state| {
-            state
-                .sessions
-                .lock()
-                .ok()
-                .and_then(|mut sessions| sessions.remove(&id_for_reader))
-        });
-        drop(session);
+        remove_session(&app_for_reader, &id_for_reader);
     });
+
+    // The reader only sees EOF once *every* holder of the terminal closes it.
+    // A background job that outlives the shell (`cmd &` + `disown`, a nohup'd
+    // server) keeps it open, and the panel used to stay up with a dead
+    // shell. When the shell has exited and EOF doesn't follow shortly, end
+    // the session anyway; the job keeps running, detached from the panel.
+    let app_for_watch = app.clone();
+    let id_for_watch = id.clone();
+    let exit_for_watch = exit.clone();
+    let _ = std::thread::Builder::new()
+        .name("pty-exit-watch".into())
+        .spawn(move || {
+            if exit_rx.recv().is_err() {
+                return;
+            }
+            let deadline = std::time::Instant::now() + EOF_AFTER_EXIT_GRACE;
+            while std::time::Instant::now() < deadline {
+                if exit_for_watch.fired.load(Ordering::SeqCst) {
+                    return; // normal path: EOF arrived, emitter ended it
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if exit_for_watch.fired.load(Ordering::SeqCst) {
+                return;
+            }
+            // Don't announce the exit to a panel that isn't listening yet.
+            let attach_deadline = std::time::Instant::now() + ATTACH_TIMEOUT;
+            while !flow.is_attached.load(Ordering::SeqCst)
+                && std::time::Instant::now() < attach_deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            exit_for_watch.fire();
+            remove_session(&app_for_watch, &id_for_watch);
+        });
 
     Ok(id)
 }
 
-#[tauri::command]
-pub async fn write_to_pty(
-    state: State<'_, PtyManager>,
-    id: String,
-    data: String,
-) -> Result<(), String> {
-    let writer = {
-        let sessions = state
+/// Drop a session from the manager (terminating its shell if still alive).
+/// Call from a blocking-capable thread. try_state: during process teardown
+/// managed state may already be gone, and state() would panic.
+fn remove_session(app: &AppHandle, id: &str) {
+    let session = app.try_state::<PtyManager>().and_then(|state| {
+        state
             .sessions
             .lock()
-            .map_err(|e| format!("lock poisoned: {e}"))?;
-        let session = sessions.get(&id).ok_or_else(|| format!("no session {id}"))?;
-        session.writer.clone()
-    };
-    // A PTY write blocks when the kernel buffer is full and the child isn't
-    // draining it (e.g. a stopped process). Run it off the async workers so a
-    // few stuck writes can't starve every other command.
-    tokio::task::spawn_blocking(move || {
-        let mut writer = writer.lock().map_err(|e| format!("lock poisoned: {e}"))?;
-        writer
-            .write_all(data.as_bytes())
-            .map_err(|e| format!("write failed: {e}"))?;
-        writer.flush().map_err(|e| format!("flush failed: {e}"))
-    })
-    .await
-    .map_err(|e| format!("join failed: {e}"))?
+            .ok()
+            .and_then(|mut sessions| sessions.remove(id))
+    });
+    drop(session);
+}
+
+fn session_flow(state: &PtyManager, id: &str) -> Result<Arc<Flow>, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?;
+    let session = sessions.get(id).ok_or_else(|| format!("no session {id}"))?;
+    Ok(session.flow.clone())
+}
+
+/// The frontend's listeners for this PTY are up: start delivering output.
+#[tauri::command]
+pub async fn attach_pty(state: State<'_, PtyManager>, id: String) -> Result<(), String> {
+    let flow = session_flow(&state, &id)?;
+    // A (re)mounted panel starts with nothing outstanding; acks the previous
+    // instance never sent must not count against it.
+    flow.unacked.store(0, Ordering::SeqCst);
+    flow.acked.notify_one();
+    flow.is_attached.store(true, Ordering::SeqCst);
+    flow.attached.notify_one();
+    Ok(())
+}
+
+/// The frontend finished processing `count` data events (xterm write
+/// callbacks fired), letting a paused emitter continue.
+#[tauri::command]
+pub async fn ack_pty(
+    state: State<'_, PtyManager>,
+    id: String,
+    count: usize,
+) -> Result<(), String> {
+    let flow = session_flow(&state, &id)?;
+    let _ = flow
+        .unacked
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.saturating_sub(count))
+        });
+    flow.acked.notify_one();
+    Ok(())
+}
+
+/// Synchronous on purpose: sync commands run in arrival order on the main
+/// thread, which keeps keystrokes in order (separate async tasks could
+/// reorder them). It only hands the bytes to the session's writer thread,
+/// so it never blocks on the PTY.
+#[tauri::command]
+pub fn write_to_pty(state: State<'_, PtyManager>, id: String, data: String) -> Result<(), String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?;
+    let session = sessions.get(&id).ok_or_else(|| format!("no session {id}"))?;
+    session
+        .input
+        .send(data.into_bytes())
+        .map_err(|_| format!("session {id} no longer accepts input"))
 }
 
 #[tauri::command]

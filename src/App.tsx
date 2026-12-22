@@ -397,6 +397,14 @@ function App() {
     })();
   }, []);
 
+  // Turning the update check off removes a badge it already put up.
+  const checkUpdates = useAppStore((s) => s.settings.checkForUpdatesOnStartup);
+  useEffect(() => {
+    if (!checkUpdates && useAppStore.getState().updateInfo) {
+      useAppStore.getState().setUpdateInfo(null);
+    }
+  }, [checkUpdates]);
+
   // Update check — fires ~5s after boot and then every few hours (the app
   // tends to stay open for days, so a launch-only check misses releases),
   // only when the user opted in. checkForUpdate's 24h cache caps the actual
@@ -536,11 +544,21 @@ function App() {
       if (!stillHeld) store.commitSwitcher();
     }
 
+    // Losing focus mid-cycle means the modifier's keyup goes to another app:
+    // the overlay would stay open, swallow the next key and commit a switch
+    // on its release. Cancel instead.
+    function onBlur() {
+      const store = useAppStore.getState();
+      if (store.switcher) store.cancelSwitcher();
+    }
+
     window.addEventListener("keydown", onKey, { capture: true });
     window.addEventListener("keyup", onKeyUp, { capture: true });
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKey, { capture: true });
       window.removeEventListener("keyup", onKeyUp, { capture: true });
+      window.removeEventListener("blur", onBlur);
     };
   }, [actionCtx]);
 

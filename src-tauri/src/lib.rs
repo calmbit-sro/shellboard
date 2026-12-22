@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use agent_hooks::{agent_hooks_install, agent_hooks_uninstall};
 use pty::{
-    git_branch, git_status, home_dir, kill_pty, resize_pty, running_apps_snapshot, spawn_pty,
-    write_to_pty, PtyManager,
+    ack_pty, attach_pty, default_shell_path, git_branch, git_status, home_dir, is_directory,
+    kill_pty, resize_pty, running_apps_snapshot, spawn_pty, write_to_pty, PtyManager,
 };
 use std::path::Path;
 use windows::{
@@ -511,10 +511,14 @@ pub fn run() {
         .manage(PtyManager::default())
         .invoke_handler(tauri::generate_handler![
             spawn_pty,
+            attach_pty,
+            ack_pty,
             write_to_pty,
             resize_pty,
             kill_pty,
             home_dir,
+            default_shell_path,
+            is_directory,
             git_branch,
             git_status,
             running_apps_snapshot,

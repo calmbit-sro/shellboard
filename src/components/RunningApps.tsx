@@ -91,7 +91,9 @@ function computeIdleTabIds(apps: Record<string, RunningApp>): string[] {
 export function RunningApps({ open, onClose }: RunningAppsProps) {
   const [apps, setApps] = useState<Record<string, RunningApp>>({});
   const [self, setSelf] = useState<SelfMemory | null>(null);
-  const [selectedIdx, setSelectedIdx] = useState(0);
+  // Selection follows the terminal, not the row index: rows re-sort by memory
+  // on every poll, and an index would slide the highlight onto another app.
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -161,17 +163,22 @@ export function RunningApps({ open, onClose }: RunningAppsProps) {
 
   useEffect(() => {
     if (!open) return;
-    setSelectedIdx(0);
+    setSelectedId(null);
     // Focus the container so arrow/enter/esc reach its onKeyDown — the window
     // key handler intentionally ignores those, so without focus Esc wouldn't
     // close the modal. rAF waits for the element to mount + lay out.
     requestAnimationFrame(() => listRef.current?.focus());
   }, [open]);
 
-  // Keep the selection in range as the live list grows/shrinks.
-  useEffect(() => {
-    setSelectedIdx((i) => Math.min(i, Math.max(0, rows.length - 1)));
-  }, [rows.length]);
+  // A vanished (or not yet chosen) terminal falls back to the first row.
+  const selectedIdx = Math.max(
+    0,
+    rows.findIndex((r) => r.sessionId === selectedId),
+  );
+  const selectAt = (i: number) => {
+    const row = rows[Math.max(0, Math.min(rows.length - 1, i))];
+    if (row) setSelectedId(row.sessionId);
+  };
 
   useEffect(() => {
     itemRefs.current[selectedIdx]?.scrollIntoView({ block: "nearest" });
@@ -222,10 +229,10 @@ export function RunningApps({ open, onClose }: RunningAppsProps) {
         onKeyDown={(e) => {
           if (e.key === "ArrowDown") {
             e.preventDefault();
-            setSelectedIdx((i) => Math.min(rows.length - 1, i + 1));
+            selectAt(selectedIdx + 1);
           } else if (e.key === "ArrowUp") {
             e.preventDefault();
-            setSelectedIdx((i) => Math.max(0, i - 1));
+            selectAt(selectedIdx - 1);
           } else if (e.key === "Enter") {
             e.preventDefault();
             const row = rows[selectedIdx];
@@ -254,7 +261,7 @@ export function RunningApps({ open, onClose }: RunningAppsProps) {
               }}
               type="button"
               className={`rapps__item ${i === selectedIdx ? "rapps__item--selected" : ""}`}
-              onMouseEnter={() => setSelectedIdx(i)}
+              onMouseEnter={() => setSelectedId(row.sessionId)}
               onClick={() => jumpTo(row)}
             >
               <span

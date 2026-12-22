@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   useAppStore,
@@ -60,12 +61,31 @@ export function Sidebar({ onOpenSettings, onAddProject }: SidebarProps) {
           const over = inside(payload.position);
           setFileHover(false);
           if (!over) return;
+          // A project is a folder; a dropped file used to become a project
+          // whose shell then failed to start in it.
+          let skipped = 0;
           for (const path of payload.paths) {
+            const isDir = await invoke<boolean>("is_directory", { path }).catch(
+              () => false,
+            );
+            if (!isDir) {
+              skipped += 1;
+              continue;
+            }
             await addProject({
               path,
               name: basename(path),
               color: randomProjectColor(),
             });
+          }
+          if (skipped > 0) {
+            useAppStore
+              .getState()
+              .showError(
+                skipped === 1
+                  ? "Only folders can be added as projects — the dropped file was skipped."
+                  : `Only folders can be added as projects — ${skipped} dropped files were skipped.`,
+              );
           }
         } else {
           setFileHover(false);

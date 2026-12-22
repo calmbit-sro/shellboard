@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Command } from "cmdk";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useAppStore } from "../store/appStore";
 import { THEMES } from "../utils/themes";
@@ -135,7 +136,10 @@ export function CommandPalette({
                 {recent.map((r) => (
                   <Command.Item
                     key={`recent-${r.leafId}`}
-                    value={`recent terminal ${r.project.name} ${r.tab.title} ${r.cwd}`}
+                    // Ids keep values unique: cmdk tracks the selection by
+                  // value, so duplicates highlight together and Enter runs
+                  // the first one.
+                  value={`recent terminal ${r.project.name} ${r.tab.title} ${r.cwd} ${r.leafId}`}
                     onSelect={run(() => store.revealTerminal(r.leafId))}
                     className="palette__item"
                   >
@@ -198,7 +202,7 @@ export function CommandPalette({
               {projects.map((p) => (
                 <Command.Item
                   key={`project-${p.id}`}
-                  value={`project ${p.name} ${p.path}`}
+                  value={`project ${p.name} ${p.path} ${p.id}`}
                   onSelect={run(() => store.openProject(p.id))}
                   className="palette__item"
                 >
@@ -229,10 +233,12 @@ export function CommandPalette({
                 </Command.Item>
               )}
               {projects.flatMap((p) =>
-                  (p.snippets ?? []).map((s) => (
+                  // A snippet still being written (no command yet) has
+                  // nothing to run — don't list it as a blank item.
+                  (p.snippets ?? []).filter((s) => s.command.trim()).map((s) => (
                     <Command.Item
                       key={`snippet-${p.id}-${s.id}`}
-                      value={`snippet ${p.name} ${s.name} ${s.command}`}
+                      value={`snippet ${p.name} ${s.name} ${s.command} ${s.id}`}
                       onSelect={run(() => store.runSnippet(p.id, s.id))}
                       className="palette__item"
                     >
@@ -262,7 +268,7 @@ export function CommandPalette({
               {groups.map((g) => (
                 <Command.Item
                   key={`rename-group-${g.id}`}
-                  value={`rename group ${g.name}`}
+                  value={`rename group ${g.name} ${g.id}`}
                   onSelect={run(() => store.requestGroupRename(g.id))}
                   className="palette__item"
                 >
@@ -272,8 +278,22 @@ export function CommandPalette({
               {groups.map((g) => (
                 <Command.Item
                   key={`remove-group-${g.id}`}
-                  value={`remove group ${g.name}`}
-                  onSelect={run(() => store.removeGroup(g.id))}
+                  value={`remove group ${g.name} ${g.id}`}
+                  onSelect={run(async () => {
+                    // Same confirmation as the sidebar's context menu.
+                    const n = useAppStore
+                      .getState()
+                      .projects.filter((p) => p.groupId === g.id).length;
+                    const hint =
+                      n > 0
+                        ? `\n${n} project${n === 1 ? "" : "s"} will move to No group.`
+                        : "";
+                    const ok = await ask(`Remove group "${g.name}"?${hint}`, {
+                      kind: "warning",
+                      title: "Remove group",
+                    });
+                    if (ok) await useAppStore.getState().removeGroup(g.id);
+                  })}
                   className="palette__item"
                 >
                   Remove group: {g.name}

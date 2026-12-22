@@ -187,7 +187,11 @@ export function GlobalSearch({ open, onClose }: GlobalSearchProps) {
                 setSelectedIdx((i) => Math.max(0, i - 1));
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                const hit = hits[selectedIdx];
+                // Typed faster than the debounce: the list still shows the
+                // previous query's hits, so search the current text now
+                // rather than jump to a stale result.
+                const hit =
+                  query === debouncedQuery ? hits[selectedIdx] : search(query)[0];
                 if (hit) jumpTo(hit);
               } else if (e.key === "Escape") {
                 e.preventDefault();

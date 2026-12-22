@@ -23,8 +23,12 @@ export function registerTerminal(
   instances.set(id, { xterm, serializer });
 }
 
-export function unregisterTerminal(id: string): void {
-  instances.delete(id);
+/** Remove `id` only while it still belongs to this xterm: when a remount
+ * registers the new instance before the old one's cleanup runs, the old
+ * cleanup must not drop the live entry (global search, broadcast input and
+ * buffer saves would lose the terminal). */
+export function unregisterTerminal(id: string, xterm: XTerm): void {
+  if (instances.get(id)?.xterm === xterm) instances.delete(id);
 }
 
 export function getTerminal(id: string): XTerm | undefined {

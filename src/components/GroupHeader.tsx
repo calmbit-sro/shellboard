@@ -34,6 +34,9 @@ export function GroupHeader({
   const showGroupCount = useAppStore((s) => s.settings.showGroupCount);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState(group.name);
+  // Enter/Escape already decided the edit; the blur that follows when the
+  // input unmounts must not commit the draft again (after Escape it did).
+  const settledRef = useRef(false);
 
   const {
     attributes,
@@ -46,6 +49,7 @@ export function GroupHeader({
 
   useEffect(() => {
     if (editing) {
+      settledRef.current = false;
       setDraft(group.name);
       requestAnimationFrame(() => {
         inputRef.current?.focus();
@@ -93,15 +97,18 @@ export function GroupHeader({
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
+              settledRef.current = true;
               const trimmed = draft.trim();
               if (trimmed) onCommitRename(trimmed);
               else onCancelRename();
             } else if (e.key === "Escape") {
               e.preventDefault();
+              settledRef.current = true;
               onCancelRename();
             }
           }}
           onBlur={() => {
+            if (settledRef.current) return;
             const trimmed = draft.trim();
             if (trimmed && trimmed !== group.name) onCommitRename(trimmed);
             else onCancelRename();

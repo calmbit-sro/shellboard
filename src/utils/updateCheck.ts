@@ -39,27 +39,30 @@ function writeCache(entry: CacheEntry): void {
   }
 }
 
-/** Strip a leading `v`/`V` and split into numeric parts. Non-numeric
- * suffixes (rc, beta) are ignored on the contributing segment so e.g.
- * `1.2.0-rc.1` compares as `1.2.0`. Good enough for our use. */
-function parseVersion(v: string): number[] {
-  const cleaned = v.replace(/^[vV]/, "").split("-")[0];
-  return cleaned.split(".").map((s) => {
+/** Strip a leading `v`/`V`, split the core into numeric parts and note
+ * whether a pre-release suffix (`-rc.1`, `-beta`) follows. */
+function parseVersion(v: string): { parts: number[]; pre: boolean } {
+  const [core, ...suffix] = v.replace(/^[vV]/, "").split("-");
+  const parts = core.split(".").map((s) => {
     const n = parseInt(s, 10);
     return Number.isFinite(n) ? n : 0;
   });
+  return { parts, pre: suffix.length > 0 };
 }
 
-/** > 0 if a > b, < 0 if a < b, 0 equal. */
+/** > 0 if a > b, < 0 if a < b, 0 equal. A pre-release sorts before its
+ * release (semver), so someone on `1.3.0-rc.1` is offered `1.3.0`. Two
+ * pre-releases of the same core compare equal — good enough here. */
 function compareVersions(a: string, b: string): number {
   const pa = parseVersion(a);
   const pb = parseVersion(b);
-  const len = Math.max(pa.length, pb.length);
+  const len = Math.max(pa.parts.length, pb.parts.length);
   for (let i = 0; i < len; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
+    const da = pa.parts[i] ?? 0;
+    const db = pb.parts[i] ?? 0;
     if (da !== db) return da - db;
   }
+  if (pa.pre !== pb.pre) return pa.pre ? -1 : 1;
   return 0;
 }
 
@@ -94,11 +97,10 @@ export async function checkForUpdate(
     cache?.info && compareVersions(cache.info.latest, current) > 0
       ? cache.info
       : null;
-  if (
-    !options.force &&
-    cache &&
-    Date.now() - cache.checkedAt < CACHE_TTL_MS
-  ) {
+  // A checkedAt in the future (clock moved back) would otherwise keep the
+  // cache "fresh" until the clock catches up — possibly never re-checking.
+  const cacheAge = cache ? Date.now() - cache.checkedAt : Infinity;
+  if (!options.force && cache && cacheAge >= 0 && cacheAge < CACHE_TTL_MS) {
     return cachedInfo;
   }
 

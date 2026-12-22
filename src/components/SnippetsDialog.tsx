@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore, type Snippet } from "../store/appStore";
 import { Modal } from "./Modal";
 import "./SnippetsDialog.css";
@@ -30,11 +30,43 @@ export function SnippetsDialog({ projectId, onClose }: SnippetsDialogProps) {
     }
   }, [project?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Typing used to rewrite shellboard.json on every keystroke. Text edits
+  // are now saved shortly after typing pauses; structural changes (add,
+  // remove, toggle) and Run/close save at once.
+  const pendingSave = useRef<{
+    timer: ReturnType<typeof setTimeout>;
+    projectId: string;
+    snippets: Snippet[];
+  } | null>(null);
+  const flushSave = useCallback(() => {
+    const p = pendingSave.current;
+    if (!p) return;
+    clearTimeout(p.timer);
+    pendingSave.current = null;
+    void setProjectSnippets(p.projectId, p.snippets);
+  }, [setProjectSnippets]);
+  // Save whatever is pending when the dialog closes or unmounts.
+  useEffect(() => {
+    if (!projectId) flushSave();
+  }, [projectId, flushSave]);
+  useEffect(() => flushSave, [flushSave]);
+
   if (!project) return null;
 
   function commit(next: Snippet[]) {
     setDrafts(next);
+    flushSave();
     void setProjectSnippets(project!.id, next);
+  }
+
+  function commitTyping(next: Snippet[]) {
+    setDrafts(next);
+    if (pendingSave.current) clearTimeout(pendingSave.current.timer);
+    pendingSave.current = {
+      timer: setTimeout(flushSave, 400),
+      projectId: project!.id,
+      snippets: next,
+    };
   }
 
   function addSnippet() {
@@ -45,6 +77,9 @@ export function SnippetsDialog({ projectId, onClose }: SnippetsDialogProps) {
   }
   function updateSnippet(id: string, patch: Partial<Snippet>) {
     commit(drafts.map((s) => (s.id === id ? { ...s, ...patch } : s)));
+  }
+  function typeSnippet(id: string, patch: Partial<Snippet>) {
+    commitTyping(drafts.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   }
   function removeSnippet(id: string) {
     commit(drafts.filter((s) => s.id !== id));
@@ -71,14 +106,14 @@ export function SnippetsDialog({ projectId, onClose }: SnippetsDialogProps) {
                 className="snippets__name"
                 placeholder="Name"
                 value={s.name}
-                onChange={(e) => updateSnippet(s.id, { name: e.target.value })}
+                onChange={(e) => typeSnippet(s.id, { name: e.target.value })}
               />
               <input
                 className="snippets__command"
                 placeholder="command --arg"
                 value={s.command}
                 onChange={(e) =>
-                  updateSnippet(s.id, { command: e.target.value })
+                  typeSnippet(s.id, { command: e.target.value })
                 }
               />
               <label
@@ -99,7 +134,11 @@ export function SnippetsDialog({ projectId, onClose }: SnippetsDialogProps) {
                 className="snippets__run"
                 title="Run in active terminal"
                 disabled={!s.command.trim()}
-                onClick={() => void runSnippet(project.id, s.id)}
+                onClick={() => {
+                  // runSnippet reads the store — land pending typing first.
+                  flushSave();
+                  void runSnippet(project.id, s.id);
+                }}
               >
                 Run
               </button>

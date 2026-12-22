@@ -11,7 +11,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::pty::PtyManager;
 
-const MAX_BODY: usize = 256 * 1024;
+// Hook payloads carry the tool input: a PermissionRequest for a large Write
+// includes the whole file. 256 KB answered those with 413, so the "waiting"
+// state never showed. Localhost only, and bounded by READ_TIMEOUT.
+const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADERS: usize = 8 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -373,7 +376,7 @@ mod tests {
         assert_eq!(status("POST /agent?pane=a&agent=vim HTTP/1.1\r\n\r\n"), 400);
         assert_eq!(status("POST /agent?pane=a HTTP/1.1\r\n\r\n"), 400);
         assert_eq!(
-            status("POST /agent?pane=a&agent=codex HTTP/1.1\r\nContent-Length: 300000\r\n\r\n"),
+            status("POST /agent?pane=a&agent=codex HTTP/1.1\r\nContent-Length: 20000000\r\n\r\n"),
             413
         );
         assert_eq!(

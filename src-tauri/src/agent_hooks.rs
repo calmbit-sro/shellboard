@@ -50,10 +50,16 @@ const HOOK_SCRIPT: &str = r#"#!/bin/sh
 if [ "${TERM_PROGRAM-}" != Shellboard ] || [ -z "${SHELLBOARD_PANE_ID-}" ] || [ -z "${SHELLBOARD_AGENT_PORT-}" ] || [ -z "${SHELLBOARD_AGENT_TOKEN-}" ]; then
   cat >/dev/null 2>&1; exit 0
 fi
-curl -s -m 2 -o /dev/null -X POST --data-binary @- \
-  -H "X-Shellboard-Token: $SHELLBOARD_AGENT_TOKEN" -H "Content-Type: application/json" \
-  "http://127.0.0.1:$SHELLBOARD_AGENT_PORT/agent?pane=$SHELLBOARD_PANE_ID&agent=$1" >/dev/null 2>&1 \
-  || cat >/dev/null 2>&1
+# The token header comes from a here-doc on fd 3, not argv, so other local
+# users can't read it from the process list.
+if ! curl -s -m 2 -o /dev/null -X POST --data-binary @- \
+  -H @/dev/fd/3 -H "Content-Type: application/json" \
+  "http://127.0.0.1:$SHELLBOARD_AGENT_PORT/agent?pane=$SHELLBOARD_PANE_ID&agent=$1" >/dev/null 2>&1 3<<EOF
+X-Shellboard-Token: $SHELLBOARD_AGENT_TOKEN
+EOF
+then
+  cat >/dev/null 2>&1
+fi
 exit 0
 "#;
 

@@ -148,6 +148,10 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
     };
 
     let filterStartupClears = !!saved;
+    // A clear sequence split across two data events (`\e[2` + `J`) slips
+    // past a per-chunk regex; a trailing prefix of one is held back here and
+    // prepended to the next event while the filter is on.
+    let clearCarry = "";
     let graceTimer: ReturnType<typeof setTimeout> | null = null;
     let gracePin: ReturnType<typeof setInterval> | null = null;
     if (filterStartupClears) {
@@ -162,12 +166,37 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
       }, 250);
       graceTimer = setTimeout(() => {
         filterStartupClears = false;
+        if (clearCarry) {
+          xterm.write(clearCarry);
+          clearCarry = "";
+        }
         if (gracePin) clearInterval(gracePin);
         gracePin = null;
       }, 3000);
     }
     // \e[2J, \e[3J (any single digit), \e[H, \e[;H, \e[1;1H
     const STARTUP_CLEAR_RE = /\x1b\[(?:[23]J|H|;H|1;1H)/g;
+    // A chunk ending in a proper prefix of one of those sequences.
+    const STARTUP_CLEAR_PREFIX_RE = /\x1b(?:\[(?:[23]|;|1(?:;1?)?)?)?$/;
+
+    // Flow control: the backend pauses output while too many data events are
+    // un-acked, so a flood (`yes`, `cat` of a huge file) can't outrun xterm.
+    // Acked from write callbacks in small batches (well under the backend's
+    // limit, so a quiet stream never stalls on a partial batch).
+    const ACK_BATCH = 4;
+    let unackedEvents = 0;
+    // Runs inside xterm.write callbacks — must never throw.
+    const ackWritten = () => {
+      unackedEvents += 1;
+      if (unackedEvents < ACK_BATCH) return;
+      const count = unackedEvents;
+      unackedEvents = 0;
+      try {
+        void invoke("ack_pty", { id: terminalId, count }).catch(() => {});
+      } catch {
+        /* off-Tauri / IPC gone */
+      }
+    };
 
     // Copy-on-select: when the user releases the mouse after dragging a
     // selection, push it to the system clipboard. Matches iTerm2 /
@@ -289,11 +318,12 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
 
     const fitAndSync = () => {
       fitKeepingBottom();
+      // Rejects only once the PTY is gone (panel closing) — nothing to do.
       void invoke("resize_pty", {
         id: terminalId,
         cols: xterm.cols,
         rows: xterm.rows,
-      });
+      }).catch(() => {});
     };
     fitAndSyncRef.current = fitAndSync;
     fitAndSync();
@@ -376,15 +406,24 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
       const offData = await listen<PtyDataPayload>(
         `pty://${terminalId}/data`,
         (event) => {
+          // Unmounted while the other listeners were still being attached:
+          // this xterm is disposed (offData runs once they all resolve).
+          if (disposed) return;
           let data = event.payload.data;
           if (filterStartupClears) {
-            data = data.replace(STARTUP_CLEAR_RE, "");
+            data = (clearCarry + data).replace(STARTUP_CLEAR_RE, "");
+            const partial = STARTUP_CLEAR_PREFIX_RE.exec(data);
+            clearCarry = partial ? partial[0] : "";
+            if (partial) data = data.slice(0, partial.index);
             // Startup sequences the filter doesn't cover can still yank the
             // view off the restored content — keep the tail pinned for the
             // duration of the grace window.
-            xterm.write(data, () => safeScrollToBottom());
+            xterm.write(data, () => {
+              safeScrollToBottom();
+              ackWritten();
+            });
           } else {
-            xterm.write(data);
+            xterm.write(data, ackWritten);
           }
           // Flag the owning tab as having background activity if the user
           // isn't currently looking at it.
@@ -398,11 +437,13 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
         },
       );
       const offExit = await listen(`pty://${terminalId}/exit`, () => {
+        if (disposed) return;
         void useAppStore.getState().handleTerminalExit(terminalId);
       });
       const offAgent = await listen<AgentStatePayload>(
         `agent://${terminalId}/state`,
         (event) => {
+          if (disposed) return;
           const { agent, state } = event.payload;
           useAppStore.getState().setAgentState(terminalId, agent, state);
         },
@@ -414,6 +455,9 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
         return;
       }
       unlisteners.push(offData, offExit, offAgent);
+      // Listeners are up — only now may the backend deliver output and the
+      // exit event (it holds them until this call, or a few seconds).
+      void invoke("attach_pty", { id: terminalId }).catch(() => {});
     })();
 
     disposables.push(
@@ -443,7 +487,7 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
             // else the silence timer clears it.
             state.setAgentState(id, agent, "working");
           }
-          void invoke("write_to_pty", { id, data });
+          void invoke("write_to_pty", { id, data }).catch(() => {});
         }
       }),
     );
@@ -457,7 +501,7 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
     // eagerly keeps xterm and PTY in lockstep frame-by-frame.
     disposables.push(
       xterm.onResize(({ cols, rows }) => {
-        void invoke("resize_pty", { id: terminalId, cols, rows });
+        void invoke("resize_pty", { id: terminalId, cols, rows }).catch(() => {});
         // A resize reflows soft-wrap boundaries in the buffer, so the cached
         // serialized snapshot no longer matches what's on screen.
         markTerminalBufferDirty(terminalId);
@@ -499,7 +543,7 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
       });
       for (const d of disposables) d.dispose();
       for (const off of unlisteners) off();
-      unregisterTerminal(terminalId);
+      unregisterTerminal(terminalId, xterm);
       clearPromptMarks(terminalId);
       xterm.dispose();
       xtermRef.current = null;
