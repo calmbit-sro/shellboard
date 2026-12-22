@@ -476,7 +476,17 @@ pub fn home_dir() -> String {
 /// Tauri main thread (a slow/hung git would otherwise freeze the whole UI).
 fn git_command(path: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(path).stdin(std::process::Stdio::null());
+    // These run every few seconds in the background, so they must stay out
+    // of the user's way: `--no-optional-locks` keeps `git status` from
+    // taking .git/index.lock to refresh the index (which made the user's own
+    // commit/rebase fail with "index.lock exists"), and disabling
+    // core.fsmonitor stops a repo's .git/config from running an arbitrary
+    // hook command just because a terminal cd'd into it.
+    cmd.arg("-C")
+        .arg(path)
+        .arg("--no-optional-locks")
+        .args(["-c", "core.fsmonitor=false"])
+        .stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
