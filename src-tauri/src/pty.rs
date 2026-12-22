@@ -155,11 +155,16 @@ mod tests {
         // The init files are opaque strings — assert the load-bearing marks
         // and guards are present so a refactor can't silently drop them.
         let (_, envs) = super::osc7_wiring("/bin/zsh");
-        assert!(!envs.is_empty(), "zsh should wire ZDOTDIR");
-        let zshrc = std::env::temp_dir()
-            .join("shellboard-shell-init")
-            .join(".zshrc");
-        let body = std::fs::read_to_string(zshrc).unwrap();
+        let zdotdir = envs
+            .iter()
+            .find(|(k, _)| k == "ZDOTDIR")
+            .map(|(_, v)| std::path::PathBuf::from(v))
+            .expect("zsh should wire ZDOTDIR");
+        for stub in [".zshenv", ".zprofile"] {
+            assert!(zdotdir.join(stub).is_file(), "missing {stub}");
+        }
+        let body = std::fs::read_to_string(zdotdir.join(".zshrc")).unwrap();
+        assert!(body.contains("unset SHELLBOARD_USER_ZDOTDIR"));
         assert!(body.contains("133;A"));
         assert!(body.contains("133;C"));
         assert!(body.contains("133;D"));
@@ -178,9 +183,65 @@ mod tests {
     }
 }
 
-/// When shell integration is on, write a shell-specific init file into the
-/// OS temp dir and wire it into the spawned shell via the right flag:
-///   zsh  → ZDOTDIR  (custom .zshrc that sources user's then adds hooks)
+/// Per-user directory for the shell init files. Never a shared, predictable
+/// path: on Linux `temp_dir()` is the world-writable /tmp, where another
+/// user could pre-create the dir and plant a `.zshenv` that our ZDOTDIR
+/// would then run in this user's shells. Prefers `$XDG_RUNTIME_DIR` (already
+/// per-user, 0700); the dir is created 0700, and an existing one must be a
+/// real directory owned by us and not group/world-writable.
+#[cfg(not(windows))]
+fn shell_init_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("shellboard-shell-init-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Write an init file so a shell starting concurrently (session restore
+/// spawns many at once) never reads it half-written: unchanged content is
+/// left alone, anything else goes to a temp file renamed into place.
+#[cfg(not(windows))]
+fn write_init_file(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if std::fs::read_to_string(path).is_ok_and(|c| c == body) {
+        return Ok(());
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(
+        "{name}.tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// When shell integration is on, write a shell-specific init file into a
+/// per-user dir (`shell_init_dir`) and wire it into the spawned shell:
+///   zsh  → ZDOTDIR  (stub .zshenv/.zprofile/.zshrc that run the user's own
+///                    files, hand ZDOTDIR back, then add hooks)
 ///   bash → --rcfile (sources ~/.bashrc then appends PROMPT_COMMAND + traps)
 ///   fish → --init-command
 ///
@@ -194,29 +255,62 @@ mod tests {
 #[cfg(not(windows))]
 fn osc7_wiring(shell_path: &str) -> (Vec<String>, Vec<(String, String)>) {
     let base = shell_basename(shell_path);
-    let tmp = std::env::temp_dir().join("shellboard-shell-init");
-    // Best-effort; if we can't write the init file we just skip injection.
-    if std::fs::create_dir_all(&tmp).is_err() {
+    // Best-effort; if we can't get a safe dir or write the init file we just
+    // skip injection.
+    let Some(tmp) = shell_init_dir() else {
         return (Vec::new(), Vec::new());
-    }
+    };
 
     match base {
         "zsh" => {
-            let zshrc = tmp.join(".zshrc");
-            let body = r#"# Shellboard shell integration (OSC 7 cwd + OSC 133 marks)
+            // ZDOTDIR points zsh at our stubs; each one runs the user's own
+            // file with ZDOTDIR set back to theirs, and .zshrc hands ZDOTDIR
+            // back for good — so /etc/zshrc's HISTFILE, the user's .zlogin
+            // and child zsh processes all see the user's real setup.
+            let zshenv = r#"# Shellboard shell integration — see .zshrc in this directory.
+_sb_dir="$ZDOTDIR"
+_sb_user="${SHELLBOARD_USER_ZDOTDIR:-$HOME}"
+if [[ "$_sb_user" != "$_sb_dir" && -f "$_sb_user/.zshenv" ]]; then
+  ZDOTDIR="$_sb_user"
+  source "$_sb_user/.zshenv"
+  # An XDG-style ~/.zshenv moves ZDOTDIR (e.g. ~/.config/zsh): follow it.
+  _sb_user="$ZDOTDIR"
+  ZDOTDIR="$_sb_dir"
+fi
+"#;
+            let zprofile = r#"# Shellboard shell integration — see .zshrc in this directory.
+if [[ "$_sb_user" != "$_sb_dir" && -f "$_sb_user/.zprofile" ]]; then
+  ZDOTDIR="$_sb_user"
+  source "$_sb_user/.zprofile"
+  ZDOTDIR="$_sb_dir"
+fi
+"#;
+            let zshrc_head = r#"# Shellboard shell integration (OSC 7 cwd + OSC 133 marks)
 # powerlevel10k's "instant prompt" paints a provisional prompt at startup
 # and repaints the screen ~1 s later when real init finishes — that repaint
 # yanks a restored scrollback out of view (session restore / reopen tab).
 # Disable the two-phase repaint for shells we spawn; the prompt simply
 # appears once init completes.
 export POWERLEVEL9K_INSTANT_PROMPT=off
-# ZDOTDIR redirects zsh away from $HOME for .z*-style config files, so
-# source user's files manually. /etc/zprofile + /etc/zshrc still run
-# automatically in login mode (PATH on macOS comes from there).
-[ -f "$HOME/.zshenv" ] && ZDOTDIR="$HOME" source "$HOME/.zshenv"
-[ -f "$HOME/.zprofile" ] && ZDOTDIR="$HOME" source "$HOME/.zprofile"
-[ -f "$HOME/.zshrc" ] && ZDOTDIR="$HOME" source "$HOME/.zshrc"
-_shellboard_osc7() { printf '\e]7;file://%s%s\e\\' "${HOST:-$HOSTNAME}" "$PWD" }
+# /etc/zshrc (macOS) ran while ZDOTDIR pointed here and put the history file
+# in this temp dir; send it back to where the user's zsh keeps it.
+if [[ "${HISTFILE-}" == "$_sb_dir/.zsh_history" ]]; then
+  HISTFILE="$_sb_user/.zsh_history"
+fi
+# Hand ZDOTDIR back before the user's .zshrc: it sees the value it expects,
+# zsh reads the user's .zlogin from it, and child shells inherit it.
+if [[ -n "${SHELLBOARD_USER_ZDOTDIR-}" || "$_sb_user" != "$HOME" ]]; then
+  export ZDOTDIR="$_sb_user"
+else
+  unset ZDOTDIR
+fi
+unset SHELLBOARD_USER_ZDOTDIR
+if [[ "$_sb_user" != "$_sb_dir" && -f "$_sb_user/.zshrc" ]]; then
+  source "$_sb_user/.zshrc"
+fi
+unset _sb_dir _sb_user
+"#;
+            let zshrc_hooks = r#"_shellboard_osc7() { printf '\e]7;file://%s%s\e\\' "${HOST:-$HOSTNAME}" "$PWD" }
 typeset -ga chpwd_functions
 chpwd_functions+=(_shellboard_osc7)
 _shellboard_osc7
@@ -238,12 +332,26 @@ typeset -ga precmd_functions preexec_functions
 precmd_functions+=(_shellboard_osc133_precmd)
 preexec_functions+=(_shellboard_osc133_preexec)
 "#;
-            if std::fs::write(&zshrc, body).is_err() {
+            let zshrc = format!("{zshrc_head}{zshrc_hooks}");
+            if write_init_file(&tmp.join(".zshenv"), zshenv).is_err()
+                || write_init_file(&tmp.join(".zprofile"), zprofile).is_err()
+                || write_init_file(&tmp.join(".zshrc"), &zshrc).is_err()
+            {
                 return (Vec::new(), Vec::new());
             }
+            let ours = tmp.to_string_lossy().to_string();
+            // The user's own ZDOTDIR, if Shellboard was started with one (e.g.
+            // from a terminal). Empty means "unset" to the stubs.
+            let user_zdotdir = std::env::var("ZDOTDIR")
+                .ok()
+                .filter(|v| !v.is_empty() && *v != ours)
+                .unwrap_or_default();
             (
                 Vec::new(),
-                vec![("ZDOTDIR".into(), tmp.to_string_lossy().to_string())],
+                vec![
+                    ("ZDOTDIR".into(), ours),
+                    ("SHELLBOARD_USER_ZDOTDIR".into(), user_zdotdir),
+                ],
             )
         }
         "bash" => {
@@ -293,7 +401,7 @@ if [ -z "$(trap -p DEBUG)" ]; then
   trap '_shellboard_osc133_preexec' DEBUG
 fi
 "#;
-            if std::fs::write(&rc, body).is_err() {
+            if write_init_file(&rc, body).is_err() {
                 return (Vec::new(), Vec::new());
             }
             (
@@ -356,7 +464,7 @@ $env.config.hooks.pre_execution = ($env.config.hooks.pre_execution? | default []
     print -n $"(char esc)]133;C(char esc)\\"
 }]
 "#;
-            if std::fs::write(&env_file, body).is_err() {
+            if write_init_file(&env_file, body).is_err() {
                 return (Vec::new(), Vec::new());
             }
             (

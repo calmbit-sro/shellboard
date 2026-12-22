@@ -28,6 +28,9 @@ uuid = { version = "1", features = ["v4"] }
 # Process-table snapshots for the cross-platform "running apps" detector.
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 which = "8"
 

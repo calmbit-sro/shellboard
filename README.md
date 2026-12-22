@@ -268,9 +268,9 @@ PTY lifecycle is owned by the store, not by components:
 
 ### OSC 7 auto-setup (opt-in)
 
-When `Track current directory` is enabled in Settings, Shellboard writes a temporary shell init file in the OS temp dir and wires it into the spawned shell:
+When `Track current directory` is enabled in Settings, Shellboard writes a shell init file into a private per-user directory and wires it into the spawned shell:
 
-- **zsh** — custom `ZDOTDIR` with a `.zshrc` that sources the user's, then hooks `chpwd_functions`.
+- **zsh** — a temporary `ZDOTDIR` whose `.zshenv` / `.zprofile` / `.zshrc` run the user's own files (respecting their `ZDOTDIR`), hand `ZDOTDIR` back, then hook `chpwd_functions`. History, `~/.zlogin` and child shells behave as without Shellboard.
 - **bash** — `--rcfile` pointing at a generated rc that sources `~/.bashrc`, then prepends an OSC 7 emitter into `PROMPT_COMMAND`.
 - **fish** — `--init-command` with a `--on-variable PWD` function.
 

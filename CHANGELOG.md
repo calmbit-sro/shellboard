@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Agent status in the sidebar and tab bar for Claude Code and Codex, with notifications.**
 - With shell integration on, a command that ran 5 s or longer and succeeded out of sight shows a green check on its tab.
 
+### Fixed
+
+- **zsh history and config with shell integration on.** zsh in Shellboard
+  saved its history to a temporary folder instead of `~/.zsh_history` (on
+  macOS), skipped `~/.zlogin`, ignored a `ZDOTDIR` set in `~/.zshenv`
+  (e.g. `~/.config/zsh`), and passed the wrong `ZDOTDIR` to scripts started
+  from it. All of these now behave as in any other terminal.
+- **Shell integration files are private to each user.** On Linux they lived
+  in a shared folder under `/tmp`, where another user on the same machine
+  could plant startup files.
+
 ## [2.7.2] — 2026-12-10
 
 One fix: Shift+Enter now starts a new line in programs like Claude Code

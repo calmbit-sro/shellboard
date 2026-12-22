@@ -3450,6 +3450,7 @@ name = "shellboard"
 version = "2.7.2"
 dependencies = [
  "gtk",
+ "libc",
  "portable-pty",
  "serde",
  "serde_json",
