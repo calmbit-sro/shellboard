@@ -968,7 +968,8 @@ function AgentStatusField({ section }: { section?: string } = {}) {
         <>
           Installs hooks into Claude Code and Codex so the sidebar shows when an
           agent is working, waiting for you, or done. Codex asks once to trust
-          the new hook.
+          the new hook. Already-running <code>claude</code> / <code>codex</code>{" "}
+          sessions need a restart to pick up the hooks.
           {report.map((line) => (
             <span key={line} className="field-row__result">
               {line}

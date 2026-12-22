@@ -32,7 +32,7 @@
   border-top-color: var(--accent);
   border-right-color: var(--accent);
   border-radius: 50%;
-  animation: spin 0.9s linear infinite;
+  animation: status-icon-spin 0.9s linear infinite;
 }
 
 .status-icon--waiting {
@@ -63,7 +63,7 @@
   background: var(--accent);
 }
 
-@keyframes spin {
+@keyframes status-icon-spin {
   to {
     transform: rotate(360deg);
   }

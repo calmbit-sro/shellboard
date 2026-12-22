@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Agent status in the sidebar and tab bar for Claude Code and Codex, with notifications.**
+- With shell integration on, a command that ran 5 s or longer and succeeded out of sight shows a green check on its tab.
 
 ## [2.7.2] — 2026-12-10
 
