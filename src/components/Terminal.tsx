@@ -12,6 +12,7 @@ import {
 } from "@tauri-apps/plugin-clipboard-manager";
 import "@xterm/xterm/css/xterm.css";
 import { scheduleSessionSave, useAppStore } from "../store/appStore";
+import type { AgentStatePayload } from "../utils/agentStatus";
 import { findTheme } from "../utils/themes";
 import { collectLeaves } from "../utils/mosaic";
 import { pasteClipboardInto } from "../utils/clipboardPaste";
@@ -327,6 +328,11 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
         if (kind === "A") {
           const marker = xterm.registerMarker(0);
           if (marker) addPromptMark(terminalId, marker);
+          // A shell prompt: whatever agent ran here has exited.
+          const store = useAppStore.getState();
+          if (store.terminals[terminalId]?.agent) {
+            store.clearAgentState(terminalId);
+          }
         } else if (kind === "C") {
           useAppStore.getState().handleCommandStart(terminalId);
         } else if (kind === "D") {
@@ -371,6 +377,7 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
           // Flag the owning tab as having background activity if the user
           // isn't currently looking at it.
           useAppStore.getState().markTabActivity(terminalId);
+          useAppStore.getState().noteTerminalOutput(terminalId);
           // Ask for a session save so scrollback gets snapshotted after
           // new output. Heavily debounced inside the store; marking dirty
           // means only this terminal gets re-serialized by the save.
@@ -381,12 +388,20 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
       const offExit = await listen(`pty://${terminalId}/exit`, () => {
         void useAppStore.getState().handleTerminalExit(terminalId);
       });
+      const offAgent = await listen<AgentStatePayload>(
+        `agent://${terminalId}/state`,
+        (event) => {
+          const { agent, state } = event.payload;
+          useAppStore.getState().setAgentState(terminalId, agent, state);
+        },
+      );
       if (disposed) {
         offData();
         offExit();
+        offAgent();
         return;
       }
-      unlisteners.push(offData, offExit);
+      unlisteners.push(offData, offExit, offAgent);
     })();
 
     disposables.push(
@@ -397,12 +412,20 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
         const tab = state.tabs.find(
           (t) => t.mosaic && collectLeaves(t.mosaic).includes(terminalId),
         );
-        if (tab && tab.broadcastInput && tab.mosaic) {
-          for (const id of collectLeaves(tab.mosaic)) {
-            void invoke("write_to_pty", { id, data });
+        const targets =
+          tab && tab.broadcastInput && tab.mosaic
+            ? collectLeaves(tab.mosaic)
+            : [terminalId];
+        for (const id of targets) {
+          // Agents fire no hook when Esc interrupts them, so drop the state
+          // here. A lone "\x1b" is the Esc key, not the start of a sequence.
+          if (data === "\x1b") {
+            const activity = state.terminals[id]?.activity;
+            if (activity === "working" || activity === "waiting") {
+              state.clearAgentState(id);
+            }
           }
-        } else {
-          void invoke("write_to_pty", { id: terminalId, data });
+          void invoke("write_to_pty", { id, data });
         }
       }),
     );

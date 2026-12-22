@@ -9,7 +9,7 @@ import {
 // failure must never surface as an app error.
 let permitted: boolean | null = null;
 
-export function notifyCommandFinished(title: string, body: string): void {
+export function notify(title: string, body: string): void {
   void (async () => {
     try {
       if (permitted === null) {

@@ -1,0 +1,51 @@
+import type { Tab, TerminalSession } from "../store/appStore";
+import { collectLeaves } from "./mosaic";
+
+export type AgentKind = "claude" | "codex";
+export type AgentState = "working" | "waiting" | "done" | "failed";
+export type PanelStatus = AgentState | "unread";
+
+/** Payload of the `agent://{ptyId}/state` event. */
+export type AgentStatePayload = {
+  agent: AgentKind;
+  state: AgentState | "none";
+  event: string;
+};
+
+const PRIORITY: Record<PanelStatus, number> = {
+  waiting: 5,
+  failed: 4,
+  working: 3,
+  done: 2,
+  unread: 1,
+};
+
+/** The more urgent of two statuses. */
+export function combineStatus(
+  a: PanelStatus | null,
+  b: PanelStatus | null,
+): PanelStatus | null {
+  if (!a) return b;
+  if (!b) return a;
+  return PRIORITY[b] > PRIORITY[a] ? b : a;
+}
+
+export function tabStatus(
+  tab: Tab,
+  terminals: Record<string, TerminalSession>,
+): PanelStatus | null {
+  let status = combineStatus(
+    tab.hasFailed ? "failed" : null,
+    tab.hasUnread ? "unread" : null,
+  );
+  if (tab.mosaic) {
+    for (const id of collectLeaves(tab.mosaic)) {
+      status = combineStatus(status, terminals[id]?.activity ?? null);
+    }
+  }
+  return status;
+}
+
+export function agentLabel(a: AgentKind): string {
+  return a === "claude" ? "Claude Code" : "Codex";
+}

@@ -36,7 +36,12 @@ import {
   type PersistedTab,
 } from "../utils/sessionSerialize";
 import { flushAllWrites } from "../utils/terminalRegistry";
-import { notifyCommandFinished } from "../utils/notify";
+import { notify } from "../utils/notify";
+import {
+  agentLabel,
+  type AgentKind,
+  type AgentState,
+} from "../utils/agentStatus";
 import { DEFAULT_THEME_ID, findTheme } from "../utils/themes";
 import { isValidBinding, type Binding } from "../shortcuts/binding";
 import { isKnownActionId } from "../shortcuts/registry";
@@ -51,6 +56,11 @@ export type TerminalSession = {
   /** Set while a command is running (OSC 133;C → D). Drives the
    * long-command notification threshold. */
   commandStartedAt?: number;
+  /** Session-only (never persisted): what the terminal is doing, as shown in
+   * the tab bar and sidebar. */
+  activity?: AgentState;
+  /** The agent that set `activity`; absent for a shell command's "done". */
+  agent?: AgentKind;
 };
 
 export type Tab = {
@@ -161,6 +171,11 @@ export type Settings = {
   /** OS notification when a command that ran ≥ 5 s finishes while its tab
    * is inactive or the window is unfocused. Needs shell integration. */
   notifyLongCommands: boolean;
+  /** Show what Claude Code / Codex are doing in each terminal. */
+  agentStatus: boolean;
+  /** OS notification when an agent needs input or finishes while its terminal
+   * isn't visible. Only relevant with agentStatus on. */
+  notifyAgents: boolean;
   /** Snapshot xterm scrollback to buffers.json so session restore can
    * replay it. Off = nothing is written and existing buffers are cleared
    * on toggle; restored sessions come back with empty terminals. */
@@ -207,6 +222,8 @@ export const DEFAULT_SETTINGS: Settings = {
   shellArgs: "",
   checkForUpdatesOnStartup: true,
   notifyLongCommands: true,
+  agentStatus: false,
+  notifyAgents: true,
   persistScrollback: true,
   showPanelHeader: true,
   showGroupCount: true,
@@ -458,6 +475,16 @@ type AppState = {
   handleCommandStart: (terminalId: string) => void;
   /** OSC 133;D — a command finished with this exit code. */
   handleCommandEnd: (terminalId: string, exitCode: number) => void;
+  /** An agent hook event for a terminal. Ignored for terminals of other
+   * windows and while the agentStatus setting is off. */
+  setAgentState: (
+    terminalId: string,
+    agent: AgentKind,
+    state: AgentState | "none",
+  ) => void;
+  clearAgentState: (terminalId: string) => void;
+  /** PTY output arrived: a `working` agent is still alive. */
+  noteTerminalOutput: (terminalId: string) => void;
   /** Per-window terminal zoom, added to settings.terminalFontSize. */
   zoomOffset: number;
   setZoomOffset: (offset: number) => void;
@@ -564,6 +591,14 @@ function clampSettings(s: Partial<Settings>): Settings {
       typeof s.notifyLongCommands === "boolean"
         ? s.notifyLongCommands
         : DEFAULT_SETTINGS.notifyLongCommands,
+    agentStatus:
+      typeof s.agentStatus === "boolean"
+        ? s.agentStatus
+        : DEFAULT_SETTINGS.agentStatus,
+    notifyAgents:
+      typeof s.notifyAgents === "boolean"
+        ? s.notifyAgents
+        : DEFAULT_SETTINGS.notifyAgents,
     persistScrollback:
       typeof s.persistScrollback === "boolean"
         ? s.persistScrollback
@@ -762,6 +797,42 @@ function maybeWarnTerminalCount(
   } else {
     warnedHighTerminalCount = false;
   }
+}
+
+/** A working agent TUI animates continuously, so this much silence means it
+ * stopped without telling us (killed, crashed, interrupted). */
+const AGENT_SILENCE_MS = 60_000;
+/** One timer per terminal whose agent is `working`, and for no other. */
+const agentSilenceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function cancelAgentSilenceTimer(terminalId: string): void {
+  clearTimeout(agentSilenceTimers.get(terminalId));
+  agentSilenceTimers.delete(terminalId);
+}
+
+function armAgentSilenceTimer(terminalId: string): void {
+  cancelAgentSilenceTimer(terminalId);
+  agentSilenceTimers.set(
+    terminalId,
+    setTimeout(() => {
+      useAppStore.getState().clearAgentState(terminalId);
+    }, AGENT_SILENCE_MS),
+  );
+}
+
+function findOwningTab(tabs: Tab[], terminalId: string): Tab | undefined {
+  return tabs.find(
+    (t) => t.mosaic && collectLeaves(t.mosaic).includes(terminalId),
+  );
+}
+
+/** The user can see this terminal: its tab is active and the window focused. */
+function isTerminalVisible(
+  state: { tabs: Tab[]; activeTabId: string | null },
+  terminalId: string,
+): boolean {
+  const tab = findOwningTab(state.tabs, terminalId);
+  return !!tab && tab.id === state.activeTabId && document.hasFocus();
 }
 
 let scratchCloseInFlight: Promise<void> | null = null;
@@ -1610,6 +1681,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   handleTerminalExit: async (terminalId) => {
+    cancelAgentSilenceTimer(terminalId);
     const { tabs } = get();
     const tab = tabs.find(
       (t) => t.mosaic && collectLeaves(t.mosaic).includes(terminalId),
@@ -2159,7 +2231,63 @@ export const useAppStore = create<AppState>()((set, get) => ({
     });
   },
 
-  handleCommandStart: (terminalId) =>
+  setAgentState: (terminalId, agent, next) => {
+    const state = get();
+    const current = state.terminals[terminalId];
+    if (!state.settings.agentStatus || !current) return;
+    const visible = isTerminalVisible(state, terminalId);
+    // "done" in front of the user's eyes needs no indicator.
+    if (next === "none" || (next === "done" && visible)) {
+      get().clearAgentState(terminalId);
+      return;
+    }
+    if (next === "working") armAgentSilenceTimer(terminalId);
+    else cancelAgentSilenceTimer(terminalId);
+    if (current.activity === next && current.agent === agent) return;
+    set((s) => ({
+      terminals: {
+        ...s.terminals,
+        [terminalId]: { ...s.terminals[terminalId], activity: next, agent },
+      },
+    }));
+    if (
+      (next === "waiting" || next === "done") &&
+      current.activity !== next &&
+      !visible &&
+      state.settings.notifyAgents
+    ) {
+      const tab = findOwningTab(state.tabs, terminalId);
+      const project = tab
+        ? state.projects.find((p) => p.id === tab.projectId)
+        : undefined;
+      const what = next === "waiting" ? "needs your input" : "finished";
+      notify(
+        IS_SCRATCH ? "Scratch" : (project?.name ?? "Shellboard"),
+        [`${agentLabel(agent)} ${what}`, tab?.title]
+          .filter(Boolean)
+          .join(" · "),
+      );
+    }
+  },
+
+  clearAgentState: (terminalId) => {
+    cancelAgentSilenceTimer(terminalId);
+    set((state) => {
+      const current = state.terminals[terminalId];
+      if (!current || (!current.activity && !current.agent)) return state;
+      const { activity: _activity, agent: _agent, ...rest } = current;
+      return { terminals: { ...state.terminals, [terminalId]: rest } };
+    });
+  },
+
+  noteTerminalOutput: (terminalId) => {
+    // Runs for every output chunk: no store access unless an agent is working.
+    if (agentSilenceTimers.has(terminalId)) armAgentSilenceTimer(terminalId);
+  },
+
+  handleCommandStart: (terminalId) => {
+    // A new shell command means the agent that was here has exited.
+    if (get().terminals[terminalId]?.agent) get().clearAgentState(terminalId);
     set((state) => {
       const current = state.terminals[terminalId];
       if (!current) return state;
@@ -2169,9 +2297,12 @@ export const useAppStore = create<AppState>()((set, get) => ({
           [terminalId]: { ...current, commandStartedAt: Date.now() },
         },
       };
-    }),
+    });
+  },
 
   handleCommandEnd: (terminalId, exitCode) => {
+    // The prompt is back, so any agent in this terminal is gone.
+    if (get().terminals[terminalId]?.agent) get().clearAgentState(terminalId);
     const current = get().terminals[terminalId];
     if (!current) return;
     const startedAt = current.commandStartedAt;
@@ -2209,16 +2340,19 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const runtime = startedAt ? Date.now() - startedAt : 0;
     const unwatched =
       !tab || tab.id !== state.activeTabId || !document.hasFocus();
-    if (
-      runtime >= LONG_COMMAND_MS &&
-      unwatched &&
-      state.settings.notifyLongCommands
-    ) {
+    if (runtime < LONG_COMMAND_MS || !unwatched) return;
+    set((s) => ({
+      terminals: {
+        ...s.terminals,
+        [terminalId]: { ...s.terminals[terminalId], activity: "done" },
+      },
+    }));
+    if (state.settings.notifyLongCommands) {
       const project = tab
         ? state.projects.find((p) => p.id === tab.projectId)
         : undefined;
       const where = [project?.name, tab?.title].filter(Boolean).join(" · ");
-      notifyCommandFinished(
+      notify(
         exitCode === 0
           ? "Command finished"
           : `Command failed (exit ${exitCode})`,
@@ -2470,6 +2604,35 @@ async function flushSessionSaveOnce(): Promise<void> {
     console.error("session save failed:", err);
   }
 }
+
+/** The user is now looking at the active tab: its finished / failed marks
+ * have been seen. `working` and `waiting` stay — they're still true. */
+function clearSeenAgentStates(): void {
+  const { tabs, activeTabId, terminals } = useAppStore.getState();
+  const mosaic = tabs.find((t) => t.id === activeTabId)?.mosaic;
+  if (!mosaic) return;
+  for (const id of collectLeaves(mosaic)) {
+    const activity = terminals[id]?.activity;
+    if (activity === "done" || activity === "failed") {
+      useAppStore.getState().clearAgentState(id);
+    }
+  }
+}
+
+window.addEventListener("focus", clearSeenAgentStates);
+
+useAppStore.subscribe((state, prev) => {
+  // Every way of switching tabs ends in a new activeTabId (setActiveTab,
+  // revealTerminal, closing the active tab).
+  if (state.activeTabId !== prev.activeTabId) clearSeenAgentStates();
+  // Turning the feature off must not leave indicators stuck. Settings can
+  // also arrive from another window, hence here and not in updateSettings.
+  if (prev.settings.agentStatus && !state.settings.agentStatus) {
+    for (const t of Object.values(state.terminals)) {
+      if (t.agent) state.clearAgentState(t.id);
+    }
+  }
+});
 
 useAppStore.subscribe((state, prev) => {
   if (
