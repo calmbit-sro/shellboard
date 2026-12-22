@@ -49,3 +49,17 @@ export function tabStatus(
 export function agentLabel(a: AgentKind): string {
   return a === "claude" ? "Claude Code" : "Codex";
 }
+
+/** One row of `agent_hooks_install` / `agent_hooks_uninstall`. */
+export type AgentHookResult = {
+  agent: AgentKind;
+  status:
+    | "installed"
+    | "updated"
+    | "unchanged"
+    | "removed"
+    | "not_found"
+    | "skipped"
+    | "error";
+  message?: string | null;
+};

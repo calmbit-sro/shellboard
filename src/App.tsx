@@ -47,6 +47,7 @@ import {
 } from "./utils/persistence";
 import { findTheme } from "./utils/themes";
 import { checkForUpdate } from "./utils/updateCheck";
+import type { AgentHookResult } from "./utils/agentStatus";
 import {
   IS_SCRATCH,
   SCRATCH_PROJECT_ID,
@@ -335,6 +336,20 @@ function App() {
           sidebarVisible: sidebarVisibleSaved ?? undefined,
           settings: settings ?? undefined,
         });
+
+        // Repair the agent hooks in case the user or another tool rewrote
+        // the config files. Main window only; scratch boot never gets here.
+        if (useAppStore.getState().settings.agentStatus) {
+          void invoke<AgentHookResult[]>("agent_hooks_install")
+            .then((results) => {
+              for (const r of results) {
+                if (r.status === "error") {
+                  console.error(`agent hooks (${r.agent}):`, r.message);
+                }
+              }
+            })
+            .catch((err) => console.error("agent hooks repair failed:", err));
+        }
 
         let didRestore = false;
         if (session && Object.keys(session.tabsByProject).length > 0) {

@@ -197,6 +197,13 @@
   flex-direction: column;
 }
 
+.settings-section__subhead {
+  margin: 18px 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
 /* ── Field row ────────────────────────────────────────────────────────── */
 
 .field-row {
@@ -720,4 +727,14 @@
 
 .search-result .field-row__chip {
   display: none;
+}
+
+.field-row__result {
+  display: block;
+  margin-top: 4px;
+}
+
+.sb-toggle:disabled {
+  opacity: 0.5;
+  cursor: default;
 }

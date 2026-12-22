@@ -56,7 +56,11 @@ OSC 7 cwd tracking (when `autoCwdTracking` is on) writes a shell-specific init f
 
 ### Tauri command surface
 
-`spawn_pty(cols, rows, cwd?, autoCwdTracking?) → String`, `write_to_pty(id, data)`, `resize_pty(id, cols, rows)`, `kill_pty(id)`, `home_dir() → String`, `git_branch(path) → Option<String>`, `git_status(path) → Option<GitStatus>`, `open_scratch_window(...)`, `discard_scratch_window(id)`, `window_labels() → Vec<String>`, `exit_app()`, `set_menu_shortcuts`, `running_apps_snapshot`. Events: `pty://{id}/data` and `pty://{id}/exit`. Capabilities are declared in `src-tauri/capabilities/default.json`.
+`spawn_pty(cols, rows, cwd?, autoCwdTracking?) → String`, `write_to_pty(id, data)`, `resize_pty(id, cols, rows)`, `kill_pty(id)`, `home_dir() → String`, `git_branch(path) → Option<String>`, `git_status(path) → Option<GitStatus>`, `open_scratch_window(...)`, `discard_scratch_window(id)`, `window_labels() → Vec<String>`, `exit_app()`, `set_menu_shortcuts`, `running_apps_snapshot`, `agent_hooks_install() → Vec<AgentHookResult>`, `agent_hooks_uninstall() → Vec<AgentHookResult>`. Events: `pty://{id}/data`, `pty://{id}/exit` and `agent://{id}/state`. Capabilities are declared in `src-tauri/capabilities/default.json`.
+
+### Agent status
+
+The sidebar and tab bar show what Claude Code / Codex is doing in each terminal (opt-in `agentStatus` setting, macOS and Linux only). `spawn_pty` sets `SHELLBOARD_PANE_ID`, `SHELLBOARD_AGENT_PORT` and `SHELLBOARD_AGENT_TOKEN`; the installed hooks (`src-tauri/src/agent_hooks.rs`) do nothing without them, and otherwise POST the hook JSON to a localhost endpoint (`src-tauri/src/agent_status.rs`) that maps it to a state and emits `agent://{id}/state`. Clearing rules and notifications live in the store (`setAgentState`), aggregation in `src/utils/agentStatus.ts`. Hooks are installed from the settings toggle and repaired on each main-window start.
 
 ### Multi-window / scratch windows
 
@@ -84,6 +88,7 @@ Cmd/Ctrl+Shift+N opens a scratch window: a project-less extra window, discarded 
 
 ## Things to watch out for
 
+- **Agent hooks are append-only because Codex trust is positional** (`hooks.json:<event>:<groupIdx>:<hookIdx>`). Install only appends our group or updates its command in place; never reorder or edit foreign hooks, and never touch `~/.codex/config.toml`.
 - **GTK's menu bar takes F10 before the webview sees it**, so htop/mc never got it. `apply_menu_bar_f10` clears the global `gtk-menu-bar-accel` at startup; the Linux-only `f10OpensMenu` setting turns it back on. Nothing is needed on macOS.
 - `customTitle` on `Tab` and `autoCwdName` on `Project` exist to suppress automatic retitling — preserve their semantics if you touch tab/project rename code.
 - Shell output is decoded with `String::from_utf8_lossy`, so non-UTF-8 byte sequences become replacement chars. Don't assume bytes round-trip.

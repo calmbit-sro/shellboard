@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Agent status in the sidebar and tab bar for Claude Code and Codex, with notifications.**
+
 ## [2.7.2] — 2026-12-10
 
 One fix: Shift+Enter now starts a new line in programs like Claude Code

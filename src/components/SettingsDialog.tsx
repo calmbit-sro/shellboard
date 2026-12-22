@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { getName, getVersion, getTauriVersion } from "@tauri-apps/api/app";
+import { invoke } from "@tauri-apps/api/core";
 import {
   DEFAULT_SETTINGS,
   SETTINGS_LIMITS,
@@ -14,6 +15,7 @@ import {
   type ClipboardAccessMode,
   type Settings,
 } from "../store/appStore";
+import { agentLabel, type AgentHookResult } from "../utils/agentStatus";
 import { findTheme, THEMES } from "../utils/themes";
 import { Cog, Folder, Search, Terminal as TerminalIcon } from "./icons";
 import { ShortcutInput } from "./ShortcutInput";
@@ -31,6 +33,9 @@ import {
   SHORTCUT_CATEGORIES,
 } from "../shortcuts/registry";
 import "./SettingsDialog.css";
+
+// Hooks are POSIX shell scripts, so there is nothing to install on Windows.
+const HAS_AGENT_HOOKS = IS_MAC || IS_LINUX;
 
 type SettingsDialogProps = {
   open: boolean;
@@ -286,6 +291,13 @@ function SectionPane({ id }: { id: SectionId }) {
           <NotifyLongCommandsField />
           <ClipboardAccessField />
           {IS_LINUX && <F10OpensMenuField />}
+          {HAS_AGENT_HOOKS && (
+            <>
+              <h3 className="settings-section__subhead">Agent status</h3>
+              <AgentStatusField />
+              <NotifyAgentsField />
+            </>
+          )}
         </SectionHeader>
       );
     case "appearance":
@@ -552,10 +564,12 @@ function Toggle2({
   on,
   onChange,
   id,
+  disabled,
 }: {
   on: boolean;
   onChange: (next: boolean) => void;
   id?: string;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -563,6 +577,7 @@ function Toggle2({
       type="button"
       role="switch"
       aria-checked={on}
+      disabled={disabled}
       className={"sb-toggle" + (on ? " is-on" : "")}
       onClick={() => onChange(!on)}
     >
@@ -891,6 +906,90 @@ function NotifyLongCommandsField({ section }: { section?: string } = {}) {
       <Toggle2
         on={settings.notifyLongCommands}
         onChange={(v) => set("notifyLongCommands", v)}
+      />
+    </FieldRow>
+  );
+}
+
+function agentResultLine({ agent, status, message }: AgentHookResult) {
+  const name = agentLabel(agent);
+  if (status === "not_found") return `${name}: not installed on this computer`;
+  if (status === "error") return `${name}: error — ${message ?? "unknown"}`;
+  return `${name}: ${status}`;
+}
+
+function AgentStatusField({ section }: { section?: string } = {}) {
+  const { settings } = useSettings();
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<string[]>([]);
+
+  // Runs only in the window where the user clicked: other windows merely adopt
+  // the saved setting, so the config files are edited once.
+  async function toggle(on: boolean) {
+    setBusy(true);
+    setReport([]);
+    try {
+      if (on) {
+        const results = await invoke<AgentHookResult[]>("agent_hooks_install");
+        setReport(results.map(agentResultLine));
+        const found = results.filter((r) => r.status !== "not_found");
+        // Stay off only when every agent present on this computer failed.
+        if (found.length === 0 || found.some((r) => r.status !== "error")) {
+          set("agentStatus", true);
+        }
+      } else {
+        set("agentStatus", false);
+        const results = await invoke<AgentHookResult[]>("agent_hooks_uninstall");
+        setReport([
+          ...results.map(agentResultLine),
+          "Codex may ask to re-trust hooks other tools added after Shellboard's.",
+        ]);
+      }
+    } catch (err) {
+      setReport([`Error — ${String(err)}`]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <FieldRow
+      label="Show agent status (Claude Code, Codex)"
+      align="top"
+      hint={
+        <>
+          Installs hooks into Claude Code and Codex so the sidebar shows when an
+          agent is working, waiting for you, or done. Codex asks once to trust
+          the new hook.
+          {report.map((line) => (
+            <span key={line} className="field-row__result">
+              {line}
+            </span>
+          ))}
+        </>
+      }
+      section={section}
+    >
+      <Toggle2
+        on={settings.agentStatus}
+        disabled={busy}
+        onChange={(v) => void toggle(v)}
+      />
+    </FieldRow>
+  );
+}
+
+function NotifyAgentsField({ section }: { section?: string } = {}) {
+  const { settings } = useSettings();
+  return (
+    <FieldRow
+      label="Notify when an agent needs input or finishes"
+      section={section}
+    >
+      <Toggle2
+        on={settings.notifyAgents}
+        disabled={!settings.agentStatus}
+        onChange={(v) => set("notifyAgents", v)}
       />
     </FieldRow>
   );
@@ -1242,6 +1341,26 @@ const SEARCH_INDEX: ReadonlyArray<SearchEntry> = [
     keywords: "notification notify command finished exit osc 133 background",
     render: (s) => <NotifyLongCommandsField section={s} />,
   },
+  ...(HAS_AGENT_HOOKS
+    ? [
+        {
+          id: "agent-status",
+          section: "terminal" as const,
+          sectionLabel: "Terminal",
+          label: "Show agent status (Claude Code, Codex)",
+          keywords: "agent status claude code codex hooks working waiting done sidebar",
+          render: (s: string) => <AgentStatusField section={s} />,
+        },
+        {
+          id: "notify-agents",
+          section: "terminal" as const,
+          sectionLabel: "Terminal",
+          label: "Notify when an agent needs input or finishes",
+          keywords: "agent notification notify claude code codex waiting finished",
+          render: (s: string) => <NotifyAgentsField section={s} />,
+        },
+      ]
+    : []),
   {
     id: "theme",
     section: "appearance",
