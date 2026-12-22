@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import type { Project } from "../store/appStore";
+import type { PanelStatus } from "../utils/agentStatus";
+import { StatusIcon } from "./StatusIcon";
 
 type ProjectRowProps = {
   project: Project;
@@ -10,7 +12,7 @@ type ProjectRowProps = {
   displayName: string;
   editing: boolean;
   active: boolean;
-  hasActivity: boolean;
+  status: PanelStatus | null;
   /** True when the row sits under a group — adds extra left indent. */
   indented?: boolean;
   /** Lowercased substring to highlight inside displayName. */
@@ -41,7 +43,7 @@ export function ProjectRow({
   displayName,
   editing,
   active,
-  hasActivity,
+  status,
   indented = false,
   highlight = "",
   onActivate,
@@ -136,8 +138,8 @@ export function ProjectRow({
           <span className="project-row__name">
             {renderHighlighted(displayName, highlight)}
           </span>
-          {hasActivity && (
-            <span className="project-row__activity" aria-label="Activity" />
+          {status && (
+            <StatusIcon status={status} className="project-row__status" />
           )}
         </>
       )}

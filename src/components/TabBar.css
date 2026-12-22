@@ -49,19 +49,6 @@
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.02) inset;
 }
 
-.tab__activity {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--orange);
-}
-
-/* The last command in the tab failed (OSC 133 exit code ≠ 0). */
-.tab__activity--failed {
-  background: #e5484d;
-}
-
 .tab__broadcast {
   color: var(--accent);
   flex-shrink: 0;

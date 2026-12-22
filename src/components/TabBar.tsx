@@ -18,6 +18,9 @@ import { CSS } from "@dnd-kit/utilities";
 import { useAppStore, type Tab } from "../store/appStore";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { cwdLabel } from "../utils/path";
+import { tabStatus, type PanelStatus } from "../utils/agentStatus";
+import { collectLeaves } from "../utils/mosaic";
+import { StatusIcon } from "./StatusIcon";
 import { useBindingLabel } from "../shortcuts/useBindingLabel";
 import { Broadcast, Close, Plus, Search, Split, SplitH } from "./icons";
 import "./TabBar.css";
@@ -93,6 +96,16 @@ export function TabBar({ onOpenGlobalSearch }: TabBarProps = {}) {
     return cwdLabel(cwd);
   }
 
+  // On the active tab only live agent states are shown; finished / failed /
+  // unread marks are about things the user can already see.
+  function tabIndicator(tab: Tab): PanelStatus | null {
+    if (tab.id !== activeTabId) return tabStatus(tab, terminals);
+    const leaves = tab.mosaic ? collectLeaves(tab.mosaic) : [];
+    const live = leaves.map((id) => terminals[id]?.activity);
+    if (live.includes("waiting")) return "waiting";
+    return live.includes("working") ? "working" : null;
+  }
+
   // Selection follows focus: Left/Right on a focused tab activates the
   // neighbor and moves DOM focus with it.
   function moveActive(fromTabId: string, dir: -1 | 1) {
@@ -162,6 +175,7 @@ export function TabBar({ onOpenGlobalSearch }: TabBarProps = {}) {
               key={tab.id}
               tab={tab}
               displayTitle={tabDisplayTitle(tab)}
+              status={tabIndicator(tab)}
               isActive={tab.id === activeTabId}
               isEditing={editingId === tab.id}
               onActivate={() => setActiveTab(tab.id)}
@@ -246,6 +260,7 @@ type SortableTabProps = {
   /** Computed caption — basename(focused panel cwd) for non-custom tabs,
    * tab.title otherwise. */
   displayTitle: string;
+  status: PanelStatus | null;
   isActive: boolean;
   isEditing: boolean;
   onActivate: () => void;
@@ -263,6 +278,7 @@ type SortableTabProps = {
 function SortableTab({
   tab,
   displayTitle,
+  status,
   isActive,
   isEditing,
   onActivate,
@@ -342,12 +358,7 @@ function SortableTab({
         />
       ) : (
         <>
-          {tab.hasUnread && !isActive && (
-            <span
-              className={`tab__activity${tab.hasFailed ? " tab__activity--failed" : ""}`}
-              aria-label={tab.hasFailed ? "Command failed" : "Activity"}
-            />
-          )}
+          {status && <StatusIcon status={status} />}
           {tab.broadcastInput && (
             <Broadcast
               size={12}

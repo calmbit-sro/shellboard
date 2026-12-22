@@ -231,12 +231,9 @@
   letter-spacing: -0.1px;
 }
 
-.group-header__activity {
+.group-header__status {
   width: 5px;
   height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-  flex-shrink: 0;
 }
 
 .group-header__count {
@@ -343,12 +340,9 @@
   padding: 0 1px;
 }
 
-.project-row__activity {
+.project-row__status {
   width: 5px;
   height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-  flex-shrink: 0;
 }
 
 .project-row__input {

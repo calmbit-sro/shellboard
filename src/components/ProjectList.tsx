@@ -31,6 +31,11 @@ import { ColorPicker } from "./ColorPicker";
 import { GroupIconDialog } from "./GroupIconDialog";
 import { SnippetsDialog } from "./SnippetsDialog";
 import { cwdLabel } from "../utils/path";
+import {
+  combineStatus,
+  tabStatus,
+  type PanelStatus,
+} from "../utils/agentStatus";
 
 type ProjectCtxState = {
   kind: "project";
@@ -416,10 +421,18 @@ export function ProjectList({ onAddProject, search = "" }: ProjectListProps) {
     return cwdLabel(cwd);
   }
 
-  function renderProjectRow(p: Project, opts: { indented?: boolean } = {}) {
-    const hasActivity = tabs.some(
-      (t) => t.projectId === p.id && t.hasUnread,
+  const statusByProject = new Map<string, PanelStatus | null>();
+  for (const t of tabs) {
+    statusByProject.set(
+      t.projectId,
+      combineStatus(
+        statusByProject.get(t.projectId) ?? null,
+        tabStatus(t, terminals),
+      ),
     );
+  }
+
+  function renderProjectRow(p: Project, opts: { indented?: boolean } = {}) {
     return (
       <ProjectRow
         key={p.id}
@@ -427,7 +440,7 @@ export function ProjectList({ onAddProject, search = "" }: ProjectListProps) {
         displayName={projectDisplayName(p)}
         editing={renamingId === p.id}
         active={activeProjectId === p.id}
-        hasActivity={hasActivity}
+        status={statusByProject.get(p.id) ?? null}
         indented={!!opts.indented}
         highlight={searchQuery}
         onActivate={() => void openProject(p.id)}
@@ -475,8 +488,10 @@ export function ProjectList({ onAddProject, search = "" }: ProjectListProps) {
             {visibleGroups.map((group) => {
               const groupProjects = projectsByGroup.get(group.id) ?? [];
               const expanded = searchQuery ? true : !group.collapsed;
-              const groupHasActivity = groupProjects.some((p) =>
-                tabs.some((t) => t.projectId === p.id && t.hasUnread),
+              const groupStatus = groupProjects.reduce<PanelStatus | null>(
+                (status, p) =>
+                  combineStatus(status, statusByProject.get(p.id) ?? null),
+                null,
               );
               return (
                 <div key={group.id} className="project-group">
@@ -485,7 +500,7 @@ export function ProjectList({ onAddProject, search = "" }: ProjectListProps) {
                     projectCount={groupProjects.length}
                     editing={renamingGroup === group.id}
                     expanded={expanded}
-                    hasActivity={groupHasActivity}
+                    status={groupStatus}
                     onToggle={() => {
                       if (!searchQuery) void toggleGroup(group.id);
                     }}

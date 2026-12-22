@@ -40,6 +40,8 @@
   --blue:   #7aa8e8;
   --pink:   #d98ec9;
 
+  --status-failed: #e5484d; /* failed-command dot, both themes */
+
   /* per-project tint hues — used as tiny dot + 8% bg when selected */
   --proj-green:   #6ec27a;
   --proj-orange:  #e8a564;

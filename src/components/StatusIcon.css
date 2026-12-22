@@ -1,0 +1,77 @@
+/* The layout box is just the old activity dot; glyphs are centred on it and
+ * overflow into the row gap, so rows and tabs don't shift. */
+.status-icon {
+  position: relative;
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+}
+
+.status-icon svg,
+.status-icon--working::before {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+}
+
+.status-icon svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.status-icon--working::before {
+  content: "";
+  box-sizing: border-box;
+  border: 1.5px solid var(--accent-soft);
+  border-top-color: var(--accent);
+  border-right-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+.status-icon--waiting {
+  color: var(--orange);
+  animation: status-icon-pulse 2s ease-in-out infinite;
+}
+
+.status-icon--done {
+  color: var(--green);
+}
+
+.status-icon--failed,
+.status-icon--unread {
+  border-radius: 50%;
+}
+
+.status-icon--failed {
+  background: var(--status-failed);
+}
+
+.status-icon--unread {
+  background: var(--muted);
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes status-icon-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-icon--working::before,
+  .status-icon--waiting {
+    animation: none;
+  }
+}

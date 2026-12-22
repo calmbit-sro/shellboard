@@ -3,13 +3,15 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useAppStore, type ProjectGroup } from "../store/appStore";
 import { Chevron, Folder, Plus } from "./icons";
+import type { PanelStatus } from "../utils/agentStatus";
+import { StatusIcon } from "./StatusIcon";
 
 type GroupHeaderProps = {
   group: ProjectGroup;
   projectCount: number;
   editing: boolean;
   expanded: boolean;
-  hasActivity: boolean;
+  status: PanelStatus | null;
   onToggle: () => void;
   onAdd: () => void;
   onContextMenu: (x: number, y: number) => void;
@@ -22,7 +24,7 @@ export function GroupHeader({
   projectCount,
   editing,
   expanded,
-  hasActivity,
+  status,
   onToggle,
   onAdd,
   onContextMenu,
@@ -110,8 +112,8 @@ export function GroupHeader({
       ) : (
         <>
           <span className="group-header__name">{group.name}</span>
-          {hasActivity && (
-            <span className="group-header__activity" aria-label="Activity" />
+          {status && (
+            <StatusIcon status={status} className="group-header__status" />
           )}
           {showGroupCount && (
             <span className="group-header__count">{projectCount}</span>
