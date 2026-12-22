@@ -7,6 +7,8 @@ use serde::Serialize;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::agent_status;
+
 pub struct PtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
@@ -366,6 +368,7 @@ fn default_shell(
     auto_cwd_tracking: bool,
     shell_override: Option<String>,
     shell_args: Option<Vec<String>>,
+    pane_id: &str,
 ) -> CommandBuilder {
     #[cfg(windows)]
     let mut cmd = {
@@ -441,6 +444,12 @@ fn default_shell(
     cmd.env("TERM_PROGRAM", "Shellboard");
     if let Some(v) = option_env!("CARGO_PKG_VERSION") {
         cmd.env("TERM_PROGRAM_VERSION", v);
+    }
+    // Lets agent hooks running in this terminal report back to this panel.
+    if let Some(server) = agent_status::server_info() {
+        cmd.env("SHELLBOARD_PANE_ID", pane_id);
+        cmd.env("SHELLBOARD_AGENT_PORT", server.port.to_string());
+        cmd.env("SHELLBOARD_AGENT_TOKEN", &server.token);
     }
 
     let resolved_cwd = cwd.or_else(default_home);
@@ -600,11 +609,13 @@ pub async fn spawn_pty(
         })
         .map_err(|e| format!("openpty failed: {e}"))?;
 
+    let id = uuid::Uuid::new_v4().to_string();
     let cmd = default_shell(
         cwd,
         auto_cwd_tracking.unwrap_or(false),
         shell_path,
         shell_args,
+        &id,
     );
     let child = pair
         .slave
@@ -627,7 +638,6 @@ pub async fn spawn_pty(
         .try_clone_reader()
         .map_err(|e| format!("try_clone_reader failed: {e}"))?;
 
-    let id = uuid::Uuid::new_v4().to_string();
     let data_event = format!("pty://{id}/data");
     let exit_event = format!("pty://{id}/exit");
 
