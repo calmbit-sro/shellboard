@@ -719,6 +719,52 @@ const RECENT_CAP = 20;
 
 const CLOSED_TABS_CAP = 10;
 
+/** Tabs whose closeTab is in flight — a second close (double Cmd+W, an exit
+ * event racing a manual close) must not capture or respawn twice. */
+const closingTabIds = new Set<string>();
+
+type DetachResult =
+  | { kind: "unknown" }
+  | { kind: "last"; tabId: string }
+  | { kind: "removed" };
+
+/** Synchronously remove one leaf from whichever tab currently holds it,
+ * reading the *current* state (never a snapshot taken before an await), so
+ * concurrent exits/splits/closes compose instead of overwriting each other.
+ * Does not kill the PTY — callers do that after, so the resulting exit event
+ * finds nothing left to react to. Returns `last` without touching state when
+ * the leaf is its tab's only panel (the caller closes the whole tab). */
+function detachLeaf(
+  get: () => AppState,
+  set: (partial: Partial<AppState>) => void,
+  leafId: string,
+  refocus: "always" | "ifFocused",
+): DetachResult {
+  const state = get();
+  const tab = state.tabs.find(
+    (t) => t.mosaic && collectLeaves(t.mosaic).includes(leafId),
+  );
+  if (!tab || !tab.mosaic) return { kind: "unknown" };
+  const sibling = findSiblingLeaf(tab.mosaic, leafId);
+  const newMosaic = removeLeaf(tab.mosaic, leafId);
+  if (newMosaic === null) return { kind: "last", tabId: tab.id };
+
+  const remainingTerminals = { ...state.terminals };
+  delete remainingTerminals[leafId];
+  const nextFocus =
+    refocus === "always" || tab.focusedLeafId === leafId
+      ? (sibling ?? firstLeafOf(newMosaic))
+      : tab.focusedLeafId;
+  set({
+    tabs: state.tabs.map((t) =>
+      t.id === tab.id ? { ...t, mosaic: newMosaic, focusedLeafId: nextFocus } : t,
+    ),
+    terminals: remainingTerminals,
+    recentLeafIds: state.recentLeafIds.filter((id) => id !== leafId),
+  });
+  return { kind: "removed" };
+}
+
 /** How long a restored scrollback snapshot stays in the store after its
  * first consumer. Long enough for StrictMode's second mount, short enough
  * that multi-MB strings don't accumulate for the session's lifetime. */
@@ -752,8 +798,9 @@ async function spawnTerminal(
 
 async function killTerminal(id: string): Promise<void> {
   // Every path that ends a PTY funnels through here — also the right spot
-  // to release the terminal's cached serialized snapshot.
+  // to release the terminal's cached serialized snapshot and agent timer.
   dropTerminalBuffer(id);
+  cancelAgentSilenceTimer(id);
   try {
     await invoke("kill_pty", { id });
   } catch {
@@ -1189,110 +1236,127 @@ export const useAppStore = create<AppState>()((set, get) => ({
   cancelCull: () => set({ pendingCullTabIds: null }),
 
   closeTab: async (tabId) => {
-    const { tabs, activeTabId, activeProjectId, terminals } = get();
-    const tab = tabs.find((t) => t.id === tabId);
-    if (!tab) return;
-
-    // Capture the tab for reopen-closed-tab before its PTYs die. Serialized
-    // through the same dirty-cache-backed path session save uses; flush
-    // xterm write queues first so the snapshot has the final output.
-    if (tab.mosaic) {
-      try {
-        await flushAllWrites();
-      } catch {
-        /* non-fatal — serialize what we have */
+    // A second close of the same tab while the first is mid-flight (double
+    // Cmd+W, an exit event racing a manual close) would capture it twice on
+    // the reopen stack and respawn twice.
+    if (closingTabIds.has(tabId)) return;
+    if (!get().tabs.some((t) => t.id === tabId)) return;
+    closingTabIds.add(tabId);
+    try {
+      // Capture the tab for reopen-closed-tab before its PTYs die. Serialized
+      // through the same dirty-cache-backed path session save uses; flush
+      // xterm write queues first so the snapshot has the final output.
+      if (get().tabs.find((t) => t.id === tabId)?.mosaic) {
+        try {
+          await flushAllWrites();
+        } catch {
+          /* non-fatal — serialize what we have */
+        }
       }
-      const buffers: Record<string, string> = {};
-      const persisted = tabToPersisted(tab, terminals, buffers);
-      if (persisted) {
-        set((state) => ({
-          closedTabs: [
-            ...state.closedTabs,
-            {
-              projectId: tab.projectId,
-              tab: persisted,
-              buffers,
-              closedAt: Date.now(),
-            },
-          ].slice(-CLOSED_TABS_CAP),
-        }));
+
+      // Read state only now: the flush can take a while under heavy output,
+      // and tabs/splits/terminals added meanwhile must not be dropped.
+      const { tabs, activeTabId, terminals } = get();
+      const tab = tabs.find((t) => t.id === tabId);
+      if (!tab) return;
+
+      if (tab.mosaic) {
+        const buffers: Record<string, string> = {};
+        const persisted = tabToPersisted(tab, terminals, buffers);
+        if (persisted) {
+          set((state) => ({
+            closedTabs: [
+              ...state.closedTabs,
+              {
+                projectId: tab.projectId,
+                tab: persisted,
+                buffers,
+                closedAt: Date.now(),
+              },
+            ].slice(-CLOSED_TABS_CAP),
+          }));
+        }
       }
-    }
 
-    const leaves = tab.mosaic ? collectLeaves(tab.mosaic) : [];
+      const leaves = tab.mosaic ? collectLeaves(tab.mosaic) : [];
 
-    const remaining = tabs.filter((t) => t.id !== tabId);
-    const remainingTerminals = { ...terminals };
-    for (const id of leaves) delete remainingTerminals[id];
+      const remaining = tabs.filter((t) => t.id !== tabId);
+      const remainingTerminals = { ...terminals };
+      for (const id of leaves) delete remainingTerminals[id];
 
-    const siblingsInProject = remaining.filter(
-      (t) => t.projectId === tab.projectId,
-    );
+      const siblingsInProject = remaining.filter(
+        (t) => t.projectId === tab.projectId,
+      );
 
-    // If the closed tab was active and within the currently viewed project,
-    // pick a neighbouring tab in the same project.
-    let nextActive: string | null = activeTabId;
-    if (activeTabId === tabId) {
-      if (siblingsInProject.length > 0) {
-        const closedIndexInProject = tabs
-          .filter((t) => t.projectId === tab.projectId)
-          .findIndex((t) => t.id === tabId);
-        const pickIndex = Math.min(
-          closedIndexInProject,
-          siblingsInProject.length - 1,
-        );
-        nextActive = siblingsInProject[pickIndex].id;
-      } else {
-        nextActive = null;
+      // If the closed tab was active and within the currently viewed project,
+      // pick a neighbouring tab in the same project.
+      let nextActive: string | null = activeTabId;
+      if (activeTabId === tabId) {
+        if (siblingsInProject.length > 0) {
+          const closedIndexInProject = tabs
+            .filter((t) => t.projectId === tab.projectId)
+            .findIndex((t) => t.id === tabId);
+          const pickIndex = Math.min(
+            closedIndexInProject,
+            siblingsInProject.length - 1,
+          );
+          nextActive = siblingsInProject[pickIndex].id;
+        } else {
+          nextActive = null;
+        }
       }
-    }
 
-    // Clean per-project memory if the closed tab was the remembered one.
-    const nextLastActive = { ...get().lastActiveTabByProject };
-    if (nextLastActive[tab.projectId] === tabId) {
-      if (siblingsInProject.length > 0 && nextActive) {
-        nextLastActive[tab.projectId] = nextActive;
-      } else {
-        delete nextLastActive[tab.projectId];
+      // Clean per-project memory if the closed tab was the remembered one.
+      const nextLastActive = { ...get().lastActiveTabByProject };
+      if (nextLastActive[tab.projectId] === tabId) {
+        if (siblingsInProject.length > 0 && nextActive) {
+          nextLastActive[tab.projectId] = nextActive;
+        } else {
+          delete nextLastActive[tab.projectId];
+        }
       }
-    }
 
-    // Remove the tab from state BEFORE killing its PTYs. The kills emit
-    // pty exit events, and handleTerminalExit reacting to a half-closed
-    // tab used to shrink its mosaic and re-enter closeTab — the reopen
-    // stack then captured the same tab a second time as a single panel.
-    // With the tab already gone, those exit events find nothing to do.
-    set({
-      tabs: remaining,
-      activeTabId: nextActive,
-      terminals: remainingTerminals,
-      lastActiveTabByProject: nextLastActive,
-    });
+      // Remove the tab from state BEFORE killing its PTYs. The kills emit
+      // pty exit events, and handleTerminalExit reacting to a half-closed
+      // tab used to shrink its mosaic and re-enter closeTab — the reopen
+      // stack then captured the same tab a second time as a single panel.
+      // With the tab already gone, those exit events find nothing to do.
+      set({
+        tabs: remaining,
+        activeTabId: nextActive,
+        terminals: remainingTerminals,
+        lastActiveTabByProject: nextLastActive,
+      });
 
-    await Promise.all(leaves.map((id) => killTerminal(id)));
+      await Promise.all(leaves.map((id) => killTerminal(id)));
 
-    // Two cases when the project just lost its last tab:
-    //   - autoCwdName ("quick-add") projects are ephemeral — when the
-    //     user closes the last tab the whole project disappears.
-    //   - Regular projects: never leave the active one with zero tabs,
-    //     so we respawn a shell. Inactive ones are left empty (the user
-    //     opens a new tab themselves on next switch).
-    if (siblingsInProject.length === 0) {
-      // Scratch windows have a single implicit project: losing its last tab
-      // (e.g. `exit` in the last panel) closes the window. Nothing can still
-      // be running, so no confirm.
-      if (IS_SCRATCH) {
-        void get()
-          .closeScratchWindowNow()
-          .catch((e) => console.error("closeScratchWindowNow failed:", e));
-        return;
+      // Two cases when the project just lost its last tab:
+      //   - autoCwdName ("quick-add") projects are ephemeral — when the
+      //     user closes the last tab the whole project disappears.
+      //   - Regular projects: never leave the active one with zero tabs,
+      //     so we respawn a shell. Inactive ones are left empty (the user
+      //     opens a new tab themselves on next switch).
+      // Re-checked against current state: a tab may have been added to the
+      // project while the kills were in flight.
+      if (!get().tabs.some((t) => t.projectId === tab.projectId)) {
+        // Scratch windows have a single implicit project: losing its last tab
+        // (e.g. `exit` in the last panel) closes the window. Nothing can still
+        // be running, so no confirm.
+        if (IS_SCRATCH) {
+          void get()
+            .closeScratchWindowNow()
+            .catch((e) => console.error("closeScratchWindowNow failed:", e));
+          return;
+        }
+        const project = get().projects.find((p) => p.id === tab.projectId);
+        if (project?.autoCwdName) {
+          await get().removeProject(tab.projectId);
+        } else if (project && tab.projectId === get().activeProjectId) {
+          await get().addTab({ projectId: tab.projectId });
+        }
       }
-      const project = get().projects.find((p) => p.id === tab.projectId);
-      if (project?.autoCwdName) {
-        await get().removeProject(tab.projectId);
-      } else if (tab.projectId === activeProjectId) {
-        await get().addTab({ projectId: tab.projectId });
-      }
+    } finally {
+      closingTabIds.delete(tabId);
     }
   },
 
@@ -1593,11 +1657,22 @@ export const useAppStore = create<AppState>()((set, get) => ({
             second: newLeafId,
             splitPercentage: 50,
           };
-    const newMosaic = replaceLeaf(tab.mosaic, leafId, replacement);
+    // Re-read the tree after the spawn await: a concurrent split (key
+    // repeat) or exit may have changed it, and replacing into the stale
+    // copy would orphan that change's PTY or resurrect a dead leaf.
+    const current = get().tabs.find(
+      (t) => t.mosaic && collectLeaves(t.mosaic).includes(leafId),
+    );
+    if (!current || !current.mosaic) {
+      // The anchor panel (or its whole tab) went away meanwhile.
+      await killTerminal(newLeafId);
+      return;
+    }
+    const newMosaic = replaceLeaf(current.mosaic, leafId, replacement);
 
     set((state) => ({
       tabs: state.tabs.map((t) =>
-        t.id === tab.id
+        t.id === current.id
           ? { ...t, mosaic: newMosaic, focusedLeafId: newLeafId }
           : t,
       ),
@@ -1615,11 +1690,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     if (!tab || !tab.mosaic || !tab.focusedLeafId) return;
     const leafId = tab.focusedLeafId;
 
-    // Prefer the direct sibling as new focus target before we mutate the tree.
-    const sibling = findSiblingLeaf(tab.mosaic, leafId);
-    const newMosaic = removeLeaf(tab.mosaic, leafId);
-
-    if (newMosaic === null) {
+    if (removeLeaf(tab.mosaic, leafId) === null) {
       // Last panel of a scratch window's last tab: closing it closes the
       // window — ask first if something is still running.
       if (IS_SCRATCH && tabs.length === 1) {
@@ -1632,24 +1703,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
       return;
     }
 
-    await killTerminal(leafId);
-
-    set((state) => {
-      const remainingTerminals = { ...state.terminals };
-      delete remainingTerminals[leafId];
-      return {
-        tabs: state.tabs.map((t) =>
-          t.id === tab.id
-            ? {
-                ...t,
-                mosaic: newMosaic,
-                focusedLeafId: sibling ?? firstLeafOf(newMosaic),
-              }
-            : t,
-        ),
-        terminals: remainingTerminals,
-      };
-    });
+    // Remove from state first (prefers the direct sibling as new focus),
+    // then kill — the exit event then finds nothing to react to.
+    if (detachLeaf(get, set, leafId, "always").kind === "removed") {
+      await killTerminal(leafId);
+    }
   },
 
   focusPanel: (leafId) => {
@@ -1682,48 +1740,15 @@ export const useAppStore = create<AppState>()((set, get) => ({
 
   handleTerminalExit: async (terminalId) => {
     cancelAgentSilenceTimer(terminalId);
-    const { tabs } = get();
-    const tab = tabs.find(
-      (t) => t.mosaic && collectLeaves(t.mosaic).includes(terminalId),
-    );
-    if (!tab || !tab.mosaic) {
-      // Session unknown — clean up the Rust side just in case.
-      await killTerminal(terminalId);
-      return;
-    }
-
-    const sibling = findSiblingLeaf(tab.mosaic, terminalId);
-    const newMosaic = removeLeaf(tab.mosaic, terminalId);
-
-    if (newMosaic === null) {
+    const result = detachLeaf(get, set, terminalId, "ifFocused");
+    if (result.kind === "last") {
       // Last panel in tab — delegate to closeTab (handles last-tab auto-respawn).
-      await get().closeTab(tab.id);
+      await get().closeTab(result.tabId);
       return;
     }
-
-    // Kill on Rust side to drop the session from the HashMap (idempotent).
+    // Detached (or unknown session): kill on the Rust side to drop it from
+    // the HashMap (idempotent).
     await killTerminal(terminalId);
-
-    set((state) => {
-      const remainingTerminals = { ...state.terminals };
-      delete remainingTerminals[terminalId];
-      return {
-        tabs: state.tabs.map((t) =>
-          t.id === tab.id
-            ? {
-                ...t,
-                mosaic: newMosaic,
-                focusedLeafId:
-                  t.focusedLeafId === terminalId
-                    ? (sibling ?? firstLeafOf(newMosaic))
-                    : t.focusedLeafId,
-              }
-            : t,
-        ),
-        terminals: remainingTerminals,
-        recentLeafIds: state.recentLeafIds.filter((id) => id !== terminalId),
-      };
-    });
   },
 
   revealTerminal: async (leafId) => {
@@ -1844,8 +1869,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const doomedLeaves = doomedTabs.flatMap((t) =>
       t.mosaic ? collectLeaves(t.mosaic) : [],
     );
-    await Promise.all(doomedLeaves.map((leafId) => killTerminal(leafId)));
 
+    // State goes first, the kills after (see closeTab): exit events from a
+    // still-present tab would run handleTerminalExit → closeTab → addTab and
+    // spawn a fresh shell in the project being deleted. Everything below is
+    // read and written synchronously, so it can't overwrite concurrent work.
     const remainingTabs = tabs.filter((t) => t.projectId !== id);
     const remainingProjects = get().projects.filter((p) => p.id !== id);
     const remainingTerminals = { ...get().terminals };
@@ -1879,6 +1907,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
       // (and their buffers) instead of skipping them lazily forever.
       closedTabs: get().closedTabs.filter((c) => c.projectId !== id),
     });
+
+    await Promise.all(doomedLeaves.map((leafId) => killTerminal(leafId)));
 
     await saveProjects(remainingProjects);
 
@@ -2472,8 +2502,22 @@ const SAVE_MAX_WAIT_MS = 10_000;
 // enableSessionAutosave() must not switch saving back on.
 let sessionSaveDisabled = false;
 
+// False until startup has loaded (or given up on) the on-disk session. A
+// flush before that — Cmd+Q or another window's quit-flush arriving while a
+// large buffers.json is still loading — would write the empty initial state
+// over the saved layouts.
+let sessionHydrated = false;
+
+/** Startup has put the on-disk session into the store: explicit flushes
+ * (quit, window close) may write from now on, even while the debounced
+ * autosave is still deferred. */
+export function markSessionHydrated() {
+  sessionHydrated = true;
+}
+
 export function enableSessionAutosave() {
   if (sessionSaveDisabled) return;
+  sessionHydrated = true;
   sessionSaveEnabled = true;
 }
 
@@ -2535,7 +2579,9 @@ let flushInFlight: Promise<void> | null = null;
 let flushRerunRequested = false;
 
 export function flushSessionSave(): Promise<void> {
-  if (sessionSaveDisabled) return flushInFlight ?? Promise.resolve();
+  if (sessionSaveDisabled || !sessionHydrated) {
+    return flushInFlight ?? Promise.resolve();
+  }
   if (flushInFlight) {
     flushRerunRequested = true;
     return flushInFlight;

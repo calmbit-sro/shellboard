@@ -33,6 +33,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { invoke } from "@tauri-apps/api/core";
 import {
   enableSessionAutosave,
+  markSessionHydrated,
   isScratchClosing,
   useAppStore,
   type Project,
@@ -130,6 +131,7 @@ async function bootScratch(): Promise<void> {
         if (isScratchClosing()) return;
       }
       // Same deferral as the main window — see the comment there.
+      markSessionHydrated();
       setTimeout(() => enableSessionAutosave(), 3000);
       return;
     }
@@ -383,6 +385,7 @@ function App() {
         // empty buffer. Cmd+Q still flushes via onCloseRequested; this only
         // blocks the debounced autosave.
         if (didRestore) {
+          markSessionHydrated();
           setTimeout(() => enableSessionAutosave(), 3000);
         } else {
           enableSessionAutosave();
