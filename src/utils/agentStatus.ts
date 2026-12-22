@@ -63,3 +63,12 @@ export type AgentHookResult = {
     | "error";
   message?: string | null;
 };
+
+/** Sequences xterm sends by itself (focus, mouse, replies to queries). */
+const TERMINAL_REPORT_RE =
+  /^\x1b(?:\[[IO]$|\[[<M?>]|\[\d+;\d+R$|\[0n$|\[[\d;]+t$|P.|\]\d)/;
+
+/** Whether `data` from xterm's `onData` is something the user typed or pasted. */
+export function isUserInput(data: string): boolean {
+  return !TERMINAL_REPORT_RE.test(data);
+}

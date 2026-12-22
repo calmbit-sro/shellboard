@@ -12,7 +12,7 @@ import {
 } from "@tauri-apps/plugin-clipboard-manager";
 import "@xterm/xterm/css/xterm.css";
 import { scheduleSessionSave, useAppStore } from "../store/appStore";
-import type { AgentStatePayload } from "../utils/agentStatus";
+import { isUserInput, type AgentStatePayload } from "../utils/agentStatus";
 import { findTheme } from "../utils/themes";
 import { collectLeaves } from "../utils/mosaic";
 import { pasteClipboardInto } from "../utils/clipboardPaste";
@@ -416,14 +416,20 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
           tab && tab.broadcastInput && tab.mosaic
             ? collectLeaves(tab.mosaic)
             : [terminalId];
+        const typed = isUserInput(data);
         for (const id of targets) {
+          const { activity, agent } = state.terminals[id] ?? {};
           // Agents fire no hook when Esc interrupts them, so drop the state
           // here. A lone "\x1b" is the Esc key, not the start of a sequence.
           if (data === "\x1b") {
-            const activity = state.terminals[id]?.activity;
             if (activity === "working" || activity === "waiting") {
               state.clearAgentState(id);
             }
+          } else if (typed && activity === "waiting" && agent) {
+            // Nor when a question is declined, or the agent is killed while
+            // asking. Assume it was answered: the next hook corrects this,
+            // else the silence timer clears it.
+            state.setAgentState(id, agent, "working");
           }
           void invoke("write_to_pty", { id, data });
         }
