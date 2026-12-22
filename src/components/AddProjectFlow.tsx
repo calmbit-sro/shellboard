@@ -70,10 +70,15 @@ export function AddProjectFlow({
     })();
   }, [open, draft, onClose]);
 
+  // Ref, not the `saving` state: a double Enter fires both keydowns before
+  // the re-render, and addProject awaits a PTY spawn — two projects resulted.
+  const savingRef = useRef(false);
+
   async function commit() {
-    if (!draft) return;
+    if (!draft || savingRef.current) return;
     const name = draft.name.trim();
     if (!name) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const created = await addProject({
@@ -89,6 +94,7 @@ export function AddProjectFlow({
       setDraft(null);
       onClose();
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }

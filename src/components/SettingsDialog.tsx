@@ -8,6 +8,7 @@ import {
 } from "react";
 import { getName, getVersion, getTauriVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   DEFAULT_SETTINGS,
   SETTINGS_LIMITS,
@@ -33,6 +34,24 @@ import {
   SHORTCUT_CATEGORIES,
 } from "../shortcuts/registry";
 import "./SettingsDialog.css";
+
+const REPO_URL = "https://github.com/calmbit-sro/shellboard";
+
+/** Open in the system browser via the opener plugin (like AboutDialog) —
+ * a bare target="_blank" isn't reliably routed out of the webview. */
+function ExternalLink({ href, children }: { href: string; children: ReactNode }) {
+  return (
+    <a
+      href={href}
+      onClick={(e) => {
+        e.preventDefault();
+        void openUrl(href).catch(() => {});
+      }}
+    >
+      {children}
+    </a>
+  );
+}
 
 // Hooks are POSIX shell scripts, so there is nothing to install on Windows.
 const HAS_AGENT_HOOKS = IS_MAC || IS_LINUX;
@@ -474,6 +493,23 @@ function Stepper({
     if (Number.isNaN(n)) return value;
     return Math.max(min, Math.min(max, n));
   }
+  // While typing, keep the raw text and commit (clamped) on blur / Enter.
+  // Clamping each keystroke made values unreachable: clearing the font size
+  // and typing "1" snapped to the minimum 8, so "16" could never be entered.
+  const [draft, setDraft] = useState<string | null>(null);
+  function commitDraft() {
+    if (draft === null) return;
+    const n = parseInt(draft, 10);
+    setDraft(null);
+    if (!Number.isNaN(n) && clamp(n) !== value) onChange(clamp(n));
+  }
+  // Chevrons step from what's shown — WebKit doesn't blur the input when a
+  // button is clicked, so a pending draft would otherwise be ignored.
+  function bump(delta: number) {
+    const shown = draft === null ? value : parseInt(draft, 10);
+    setDraft(null);
+    onChange(clamp((Number.isNaN(shown) ? value : shown) + delta));
+  }
   return (
     <div className="sb-surface sb-stepper" style={{ width }}>
       <input
@@ -482,10 +518,11 @@ function Stepper({
         min={min}
         max={max}
         step={step}
-        value={value}
-        onChange={(e) => {
-          const n = parseInt(e.target.value, 10);
-          if (!Number.isNaN(n)) onChange(clamp(n));
+        value={draft ?? value}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commitDraft}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") commitDraft();
         }}
         className="sb-stepper__input"
       />
@@ -494,7 +531,7 @@ function Stepper({
         <button
           type="button"
           tabIndex={-1}
-          onClick={() => onChange(clamp(value + step))}
+          onClick={() => bump(step)}
           aria-label="Increase"
         >
           <svg width="8" height="5" viewBox="0 0 8 5" fill="none">
@@ -509,7 +546,7 @@ function Stepper({
         <button
           type="button"
           tabIndex={-1}
-          onClick={() => onChange(clamp(value - step))}
+          onClick={() => bump(-step)}
           aria-label="Decrease"
         >
           <svg width="8" height="5" viewBox="0 0 8 5" fill="none">
@@ -1185,29 +1222,13 @@ function AboutPane() {
         Built with Tauri {info?.tauri ?? "…"} · React · xterm.js · portable-pty
       </p>
       <div className="about-pane__links">
-        <a
-          href="https://github.com/petrhlozek/shellboard"
-          target="_blank"
-          rel="noreferrer"
-        >
-          GitHub repo
-        </a>
+        <ExternalLink href={REPO_URL}>GitHub repo</ExternalLink>
         <span className="about-pane__sep">·</span>
-        <a
-          href="https://github.com/petrhlozek/shellboard/blob/main/CHANGELOG.md"
-          target="_blank"
-          rel="noreferrer"
-        >
+        <ExternalLink href={`${REPO_URL}/blob/master/CHANGELOG.md`}>
           Changelog
-        </a>
+        </ExternalLink>
         <span className="about-pane__sep">·</span>
-        <a
-          href="https://github.com/petrhlozek/shellboard/issues/new"
-          target="_blank"
-          rel="noreferrer"
-        >
-          Report an issue
-        </a>
+        <ExternalLink href={`${REPO_URL}/issues/new`}>Report an issue</ExternalLink>
       </div>
     </div>
   );

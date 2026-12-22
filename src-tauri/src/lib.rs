@@ -75,6 +75,7 @@ fn mac_accel(id: &str) -> &'static str {
         "menu.sidebar.toggle" => "CmdOrCtrl+B",
         "menu.settings.open" => "CmdOrCtrl+,",
         "menu.palette.open" => "CmdOrCtrl+K",
+        "menu.apps.running" => "CmdOrCtrl+Shift+R",
         _ => "",
     }
 }
@@ -131,6 +132,7 @@ fn linux_combo(id: &str) -> &'static str {
         "menu.sidebar.toggle" => "Ctrl+B",
         "menu.settings.open" => "Ctrl+,",
         "menu.palette.open" => "Ctrl+K",
+        "menu.apps.running" => "Ctrl+Shift+R",
         _ => "",
     }
 }

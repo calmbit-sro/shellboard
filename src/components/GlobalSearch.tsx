@@ -143,6 +143,10 @@ export function GlobalSearch({ open, onClose }: GlobalSearchProps) {
   function scrollToLine(terminalId: string, line: number) {
     const xterm = getTerminal(terminalId);
     if (!xterm) return;
+    // Move panel focus in the store too, not just keyboard focus — otherwise
+    // the focus ring, close/split and the tab's own refocus stay on the old
+    // panel while typing lands in this one.
+    useAppStore.getState().focusPanel(terminalId);
     // Give the tab switch a frame to commit visibility before scrolling.
     requestAnimationFrame(() => {
       try {

@@ -345,7 +345,7 @@ export function CommandPalette({
                 className="palette__item"
               >
                 Next tab
-                <span className="palette__hint">{bindingLabel("switcher.next")}</span>
+                <span className="palette__hint">{bindingLabel("tab.next")}</span>
               </Command.Item>
               <Command.Item
                 value="previous tab"
@@ -353,7 +353,7 @@ export function CommandPalette({
                 className="palette__item"
               >
                 Previous tab
-                <span className="palette__hint">{bindingLabel("switcher.prev")}</span>
+                <span className="palette__hint">{bindingLabel("tab.prev")}</span>
               </Command.Item>
             </Command.Group>
 

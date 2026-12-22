@@ -190,7 +190,10 @@ export function TabBar({ onOpenGlobalSearch }: TabBarProps = {}) {
               onCommitRename={(next) => {
                 setEditingId(null);
                 const trimmed = next.trim();
-                if (trimmed && trimmed !== tab.title) {
+                // Compare with what the editor was seeded with: for a tab
+                // without a custom title that's the live cwd label, not
+                // tab.title — confirming it unchanged must not pin the name.
+                if (trimmed && trimmed !== tabDisplayTitle(tab)) {
                   renameTab(tab.id, trimmed);
                 }
               }}
