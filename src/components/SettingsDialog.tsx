@@ -239,7 +239,12 @@ export function SettingsDialog({
             type="button"
             className="sb-btn sb-btn--secondary"
             onClick={() => {
-              void useAppStore.getState().updateSettings(DEFAULT_SETTINGS);
+              // agentStatus mirrors the hooks in the agents' config files,
+              // so only its own toggle may change it.
+              const { agentStatus } = useAppStore.getState().settings;
+              void useAppStore
+                .getState()
+                .updateSettings({ ...DEFAULT_SETTINGS, agentStatus });
             }}
           >
             Reset to defaults
@@ -940,10 +945,13 @@ function AgentStatusField({ section }: { section?: string } = {}) {
       } else {
         set("agentStatus", false);
         const results = await invoke<AgentHookResult[]>("agent_hooks_uninstall");
-        setReport([
-          ...results.map(agentResultLine),
-          "Codex may ask to re-trust hooks other tools added after Shellboard's.",
-        ]);
+        const lines = results.map(agentResultLine);
+        if (results.some((r) => r.agent === "codex" && r.status === "removed")) {
+          lines.push(
+            "Codex may ask to re-trust hooks other tools added after Shellboard's.",
+          );
+        }
+        setReport(lines);
       }
     } catch (err) {
       setReport([`Error — ${String(err)}`]);
