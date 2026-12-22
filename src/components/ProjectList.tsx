@@ -500,7 +500,9 @@ export function ProjectList({ onAddProject, search = "" }: ProjectListProps) {
                     projectCount={groupProjects.length}
                     editing={renamingGroup === group.id}
                     expanded={expanded}
-                    status={groupStatus}
+                    // An expanded group shows each project's own status,
+                    // so the aggregate next to its name would only repeat it.
+                    status={expanded ? null : groupStatus}
                     onToggle={() => {
                       if (!searchQuery) void toggleGroup(group.id);
                     }}
