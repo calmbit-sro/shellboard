@@ -1,9 +1,11 @@
+mod agent_hooks;
 mod agent_status;
 mod pty;
 mod windows;
 
 use std::collections::HashMap;
 
+use agent_hooks::{agent_hooks_install, agent_hooks_uninstall};
 use pty::{
     git_branch, git_status, home_dir, kill_pty, resize_pty, running_apps_snapshot, spawn_pty,
     write_to_pty, PtyManager,
@@ -519,7 +521,9 @@ pub fn run() {
             open_scratch_window,
             discard_scratch_window,
             window_labels,
-            exit_app
+            exit_app,
+            agent_hooks_install,
+            agent_hooks_uninstall
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
