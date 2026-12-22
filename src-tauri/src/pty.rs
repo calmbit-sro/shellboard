@@ -35,6 +35,14 @@ pub struct PtyManager {
     sessions: Mutex<HashMap<String, PtySession>>,
 }
 
+impl PtyManager {
+    pub fn has_session(&self, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .is_ok_and(|sessions| sessions.contains_key(id))
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct PtyDataPayload {
     data: String,

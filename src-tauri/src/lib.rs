@@ -1,3 +1,4 @@
+mod agent_status;
 mod pty;
 mod windows;
 
@@ -491,6 +492,8 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             apply_menu_bar_f10(false);
             migrate_legacy_config(app.handle());
+            // Before any window can spawn a PTY that needs the endpoint.
+            agent_status::start(app.handle().clone());
             restore_scratch_windows(app.handle());
             Ok(())
         })
