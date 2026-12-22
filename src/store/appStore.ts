@@ -2341,12 +2341,15 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const unwatched =
       !tab || tab.id !== state.activeTabId || !document.hasFocus();
     if (runtime < LONG_COMMAND_MS || !unwatched) return;
-    set((s) => ({
-      terminals: {
-        ...s.terminals,
-        [terminalId]: { ...s.terminals[terminalId], activity: "done" },
-      },
-    }));
+    // A failed command never gets the "done" check; hasFailed covers it.
+    if (exitCode === 0) {
+      set((s) => ({
+        terminals: {
+          ...s.terminals,
+          [terminalId]: { ...s.terminals[terminalId], activity: "done" },
+        },
+      }));
+    }
     if (state.settings.notifyLongCommands) {
       const project = tab
         ? state.projects.find((p) => p.id === tab.projectId)
