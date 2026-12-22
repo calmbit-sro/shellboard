@@ -130,6 +130,7 @@ export function GlobalSearch({ open, onClose }: GlobalSearchProps) {
     // Switch project if needed (always set active so setActiveTab lands).
     if (tab.projectId !== store.activeProjectId) {
       void store.setActiveProject(tab.projectId).then(() => {
+        if (useAppStore.getState().activeProjectId !== tab.projectId) return;
         store.setActiveTab(hit.tabId);
         scrollToLine(hit.terminalId, hit.line);
       });

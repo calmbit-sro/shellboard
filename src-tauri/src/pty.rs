@@ -110,6 +110,14 @@ mod tests {
     use super::utf8_safe_split;
 
     #[test]
+    fn git_status_of_this_repo_runs_through_timeout_wrapper() {
+        let repo = env!("CARGO_MANIFEST_DIR");
+        assert!(super::git_branch_blocking(repo).is_some());
+        assert!(super::git_status_blocking(repo).is_some());
+        assert!(super::git_status_blocking("/").is_none());
+    }
+
+    #[test]
     fn holds_back_split_three_byte_char() {
         // `❯` is E2 9D AF. Split after the lead byte.
         let bytes = b"hi \xe2";
@@ -499,11 +507,62 @@ fn git_command(path: &str) -> std::process::Command {
     cmd
 }
 
-fn git_branch_blocking(path: &str) -> Option<String> {
-    let out = git_command(path)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
+/// Upper bound for one polled git call. A hung git (network FS, a stuck
+/// credential/fsmonitor helper) would otherwise pin a blocking thread and a
+/// git process per poll, every few seconds, forever.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Like `Command::output()`, but kills git and returns None after
+/// `GIT_TIMEOUT`. stdout is drained on a helper thread so a large
+/// `git status` can't deadlock on a full pipe while we wait.
+fn git_output_with_timeout(
+    mut cmd: std::process::Command,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                // Timed out (or try_wait failed): kill and reap, so no zombie
+                // and the reader sees EOF and finishes.
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let stdout = reader.join().ok()?;
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+fn git_branch_blocking(path: &str) -> Option<String> {
+    let mut cmd = git_command(path);
+    cmd.args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    let out = git_output_with_timeout(cmd)?;
     if !out.status.success() {
         return None;
     }
@@ -579,10 +638,9 @@ fn parse_status_v2(text: &str) -> GitStatus {
 }
 
 fn git_status_blocking(path: &str) -> Option<GitStatus> {
-    let out = git_command(path)
-        .args(["status", "--porcelain=v2", "--branch"])
-        .output()
-        .ok()?;
+    let mut cmd = git_command(path);
+    cmd.args(["status", "--porcelain=v2", "--branch"]);
+    let out = git_output_with_timeout(cmd)?;
     if !out.status.success() {
         return None;
     }

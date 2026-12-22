@@ -78,6 +78,7 @@ export function TopBar({ onOpenPalette, onOpenRunningApps }: TopBarProps) {
   const projects = useAppStore((s) => s.projects);
   const activeProject = projects.find((p) => p.id === activeProjectId);
   const terminalTheme = useAppStore((s) => s.settings.terminalTheme);
+  const settingsHydrated = useAppStore((s) => s.settingsHydrated);
   const updateSettings = useAppStore((s) => s.updateSettings);
 
   const [chromeTheme, setChromeTheme] = useState<"dark" | "light">(
@@ -117,6 +118,10 @@ export function TopBar({ onOpenPalette, onOpenRunningApps }: TopBarProps) {
   // as the pref for that chrome mode. Skip the next change if it's just us
   // applying the saved pref above.
   useEffect(() => {
+    // Before hydrate, terminalTheme is the built-in default, not the user's
+    // choice: following it would flip a saved light chrome to dark and
+    // record "shellboard" over the user's dark-mode theme pref.
+    if (!settingsHydrated) return;
     if (applyingPrefRef.current) {
       applyingPrefRef.current = false;
       return;
@@ -140,7 +145,7 @@ export function TopBar({ onOpenPalette, onOpenRunningApps }: TopBarProps) {
       [chromeTheme]: terminalTheme,
     };
     writeTermPrefs(termPrefsRef.current);
-  }, [terminalTheme, chromeTheme]);
+  }, [terminalTheme, chromeTheme, settingsHydrated]);
 
   const toggleChromeTheme = () => {
     const next = chromeTheme === "dark" ? "light" : "dark";

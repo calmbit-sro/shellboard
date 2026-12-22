@@ -306,14 +306,17 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
     // Requires shell cooperation (zsh's chpwd hook, bash's PROMPT_COMMAND, etc.)
     disposables.push(
       xterm.parser.registerOscHandler(7, (data) => {
-        const m = /^file:\/\/[^/]*(\/.+)$/.exec(data);
-        if (m) {
-          try {
+        // Whole body guarded: a throw from decodeURIComponent (malformed
+        // percent-encoding) or from a synchronous store subscriber would land
+        // in xterm's write queue — see "Things to watch out for".
+        try {
+          const m = /^file:\/\/[^/]*(\/.+)$/.exec(data);
+          if (m) {
             const decoded = decodeURIComponent(m[1]);
             useAppStore.getState().updateTerminalCwd(terminalId, decoded);
-          } catch {
-            /* malformed percent-encoding — ignore */
           }
+        } catch (e) {
+          console.error("OSC 7 handler failed:", e);
         }
         return true;
       }),
@@ -324,26 +327,35 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
     // hooks pty.rs injects when shell integration is on.
     disposables.push(
       xterm.parser.registerOscHandler(133, (data) => {
-        const kind = data[0];
-        if (kind === "A") {
-          const marker = xterm.registerMarker(0);
-          if (marker) addPromptMark(terminalId, marker);
-          // A shell prompt: whatever agent ran here has exited.
-          const store = useAppStore.getState();
-          if (store.terminals[terminalId]?.agent) {
-            store.clearAgentState(terminalId);
-          }
-        } else if (kind === "C") {
-          useAppStore.getState().handleCommandStart(terminalId);
-        } else if (kind === "D") {
-          const code = parseInt(data.slice(2), 10);
-          useAppStore
-            .getState()
-            .handleCommandEnd(terminalId, Number.isFinite(code) ? code : 0);
+        try {
+          handleOsc133(data);
+        } catch (e) {
+          // Store subscribers run synchronously inside set(); nothing may
+          // escape into xterm's write queue.
+          console.error("OSC 133 handler failed:", e);
         }
         return true;
       }),
     );
+    function handleOsc133(data: string) {
+      const kind = data[0];
+      if (kind === "A") {
+        const marker = xterm.registerMarker(0);
+        if (marker) addPromptMark(terminalId, marker);
+        // A shell prompt: whatever agent ran here has exited.
+        const store = useAppStore.getState();
+        if (store.terminals[terminalId]?.agent) {
+          store.clearAgentState(terminalId);
+        }
+      } else if (kind === "C") {
+        useAppStore.getState().handleCommandStart(terminalId);
+      } else if (kind === "D") {
+        const code = parseInt(data.slice(2), 10);
+        useAppStore
+          .getState()
+          .handleCommandEnd(terminalId, Number.isFinite(code) ? code : 0);
+      }
+    }
 
     // OSC 52 lets TUIs (tmux set-clipboard, neovim, lazygit, …) put text on
     // the system clipboard: ESC ] 52 ; c ; <base64> BEL. Gated by the

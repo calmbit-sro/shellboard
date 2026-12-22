@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import {
   bindingFromEvent,
   formatBinding,
+  isUsableBinding,
+  IS_MAC,
   shortcutCapture,
   type Binding,
 } from "../shortcuts/binding";
@@ -25,6 +27,9 @@ export function ShortcutInput({
   onReset,
 }: ShortcutInputProps) {
   const [capturing, setCapturing] = useState(false);
+  // Set when the last combo pressed had no Cmd/Ctrl/Alt — keep recording
+  // and tell the user why nothing was taken.
+  const [needsModifier, setNeedsModifier] = useState(false);
 
   // We can't rely on the button having keyboard focus: WKWebView (Tauri on
   // macOS) doesn't focus <button>s on click. So while recording we listen on
@@ -33,6 +38,7 @@ export function ShortcutInput({
   useEffect(() => {
     if (!capturing) return;
     shortcutCapture.set(true);
+    setNeedsModifier(false);
 
     function onKey(e: KeyboardEvent) {
       e.preventDefault();
@@ -48,6 +54,10 @@ export function ShortcutInput({
       }
       const b = bindingFromEvent(e);
       if (!b) return; // lone modifier — keep waiting for the full combo
+      if (!isUsableBinding(b)) {
+        setNeedsModifier(true);
+        return;
+      }
       onChange(b);
       setCapturing(false);
     }
@@ -80,7 +90,13 @@ export function ShortcutInput({
         title={conflict ? "This combo is used by another action" : undefined}
       >
         {capturing ? (
-          <span className="sb-shortcut__hint">Press keys…</span>
+          <span className="sb-shortcut__hint">
+            {needsModifier
+              ? IS_MAC
+                ? "Add ⌘, ⌃ or ⌥…"
+                : "Add Ctrl or Alt…"
+              : "Press keys…"}
+          </span>
         ) : (
           <kbd className="sb-shortcut__keys">{formatBinding(value)}</kbd>
         )}

@@ -230,3 +230,95 @@ export function collectLeafBufferIds(layout: PersistedLayout): string[] {
     ...collectLeafBufferIds(layout.second),
   ];
 }
+
+// --- loading untrusted session files ---
+// session.json comes from disk: older versions, a hand edit or a truncated
+// write can leave fields missing or malformed. Restore must never throw on
+// it — a throw there used to skip the deferred autosave and let the empty
+// startup state overwrite every saved layout.
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function normalizeLayout(v: unknown): PersistedLayout | null {
+  if (!isRecord(v)) return null;
+  if (v.type === "leaf") {
+    if (typeof v.cwd !== "string") return null;
+    return typeof v.bufferId === "string"
+      ? { type: "leaf", cwd: v.cwd, bufferId: v.bufferId }
+      : { type: "leaf", cwd: v.cwd };
+  }
+  if (v.type === "split") {
+    if (v.direction !== "row" && v.direction !== "column") return null;
+    const first = normalizeLayout(v.first);
+    const second = normalizeLayout(v.second);
+    if (!first || !second) return null;
+    const pct = v.splitPercentage;
+    return {
+      type: "split",
+      direction: v.direction,
+      ...(typeof pct === "number" && Number.isFinite(pct)
+        ? { splitPercentage: pct }
+        : {}),
+      first,
+      second,
+    };
+  }
+  return null;
+}
+
+function normalizeTab(v: unknown): PersistedTab | null {
+  if (!isRecord(v) || typeof v.id !== "string") return null;
+  const layout = normalizeLayout(v.layout);
+  if (!layout) return null;
+  const tab: PersistedTab = {
+    id: v.id,
+    title: typeof v.title === "string" ? v.title : "",
+    customTitle: v.customTitle === true,
+    layout,
+  };
+  if (
+    typeof v.focusedLeafIndex === "number" &&
+    Number.isInteger(v.focusedLeafIndex) &&
+    v.focusedLeafIndex >= 0
+  ) {
+    tab.focusedLeafIndex = v.focusedLeafIndex;
+  }
+  return tab;
+}
+
+/** Coerce whatever was read from session.json into a well-formed session:
+ * missing maps become `{}`, tabs with an unusable layout are dropped (the
+ * rest of the project still restores). Returns null when there's nothing
+ * resembling a session at all. */
+export function normalizePersistedSession(raw: unknown): PersistedSession | null {
+  if (!isRecord(raw)) return null;
+  const tabsByProject: Record<string, PersistedTab[]> = {};
+  if (isRecord(raw.tabsByProject)) {
+    for (const [pid, tabs] of Object.entries(raw.tabsByProject)) {
+      if (!Array.isArray(tabs)) continue;
+      const valid = tabs
+        .map(normalizeTab)
+        .filter((t): t is PersistedTab => t !== null);
+      if (valid.length > 0) tabsByProject[pid] = valid;
+    }
+  }
+  const lastActiveTabByProject: Record<string, string> = {};
+  if (isRecord(raw.lastActiveTabByProject)) {
+    for (const [pid, tid] of Object.entries(raw.lastActiveTabByProject)) {
+      if (typeof tid === "string") lastActiveTabByProject[pid] = tid;
+    }
+  }
+  const session: PersistedSession = {
+    version: 1,
+    activeProjectId:
+      typeof raw.activeProjectId === "string" ? raw.activeProjectId : null,
+    lastActiveTabByProject,
+    tabsByProject,
+  };
+  if (typeof raw.zoomOffset === "number" && Number.isFinite(raw.zoomOffset)) {
+    session.zoomOffset = raw.zoomOffset;
+  }
+  return session;
+}

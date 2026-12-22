@@ -43,7 +43,11 @@ import {
   type AgentState,
 } from "../utils/agentStatus";
 import { DEFAULT_THEME_ID, findTheme } from "../utils/themes";
-import { isValidBinding, type Binding } from "../shortcuts/binding";
+import {
+  isUsableBinding,
+  isValidBinding,
+  type Binding,
+} from "../shortcuts/binding";
 import { isKnownActionId } from "../shortcuts/registry";
 import { IS_SCRATCH, WINDOW_CONTEXT } from "../utils/windowContext";
 import { runningAppsInThisWindow, type RunningApp } from "../utils/runningApps";
@@ -270,6 +274,10 @@ type AppState = {
   sidebarWidth: number;
   sidebarVisible: boolean;
   settings: Settings;
+  /** True once hydrate() has applied the on-disk config. Before that,
+   * `settings` is DEFAULT_SETTINGS — effects that react to settings must not
+   * persist anything derived from it. */
+  settingsHydrated: boolean;
   /** When non-null, the TabBar should put this tab into inline-rename mode. */
   renamingTabId: string | null;
   /** When non-null, the ProjectList should put this project into inline-rename mode. */
@@ -642,7 +650,9 @@ function clampKeybindings(v: unknown): Record<string, Binding> {
   if (typeof v !== "object" || v === null) return {};
   const out: Record<string, Binding> = {};
   for (const [id, b] of Object.entries(v as Record<string, unknown>)) {
-    if (isKnownActionId(id) && isValidBinding(b)) out[id] = b;
+    if (isKnownActionId(id) && isValidBinding(b) && isUsableBinding(b)) {
+      out[id] = b;
+    }
   }
   return out;
 }
@@ -722,6 +732,11 @@ const CLOSED_TABS_CAP = 10;
 /** Tabs whose closeTab is in flight — a second close (double Cmd+W, an exit
  * event racing a manual close) must not capture or respawn twice. */
 const closingTabIds = new Set<string>();
+
+/** Bumped by every setActiveProject call; see there. */
+let projectActivationSeq = 0;
+/** Lazy project restores currently spawning, resolving to success. */
+const projectRestoresInFlight = new Map<string, Promise<boolean>>();
 
 type DetachResult =
   | { kind: "unknown" }
@@ -967,6 +982,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       zoomOffset: clampZoomOffset(state.settings.terminalFontSize, offset),
     })),
   settings: DEFAULT_SETTINGS,
+  settingsHydrated: false,
   renamingTabId: null,
   renamingProjectId: null,
   renamingGroupId: null,
@@ -1020,6 +1036,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
         settings: data.settings
           ? clampSettings({ ...state.settings, ...data.settings })
           : state.settings,
+        settingsHydrated: true,
       };
     }),
 
@@ -1505,6 +1522,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }));
     if (get().activeProjectId !== picked.projectId) {
       await get().setActiveProject(picked.projectId);
+      if (get().activeProjectId !== picked.projectId) return;
     }
     get().setActiveTab(newTab.id);
   },
@@ -1760,6 +1778,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
     if (!tab) return;
     if (state.activeProjectId !== tab.projectId) {
       await get().setActiveProject(tab.projectId);
+      // A later activation won the race — don't point activeTabId into a
+      // project that isn't shown.
+      if (get().activeProjectId !== tab.projectId) return;
     }
     set((s) => ({
       activeTabId: tab.id,
@@ -2119,103 +2140,139 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const project = get().projects.find((p) => p.id === projectId);
     if (!project) return;
 
+    // Activations can overlap (startup restore vs. a sidebar click, or two
+    // quick clicks). Only the latest one may change the active project, and
+    // a second activation of a project whose restore is still spawning waits
+    // for it instead of seeing "no tabs" and opening an extra one.
+    const mySeq = ++projectActivationSeq;
+
     // Lazy restore: if this project's tabs were stashed at startup
     // instead of being spawned eagerly, spawn them now. Eagerly clear the
     // pending entry first so a concurrent activation can't double-spawn.
+
     const pending = get().pendingProjectRestores[projectId];
     if (pending && pending.length > 0) {
-      set((state) => {
-        const next = { ...state.pendingProjectRestores };
-        delete next[projectId];
-        return { pendingProjectRestores: next };
-      });
-
-      const buffers = get().pendingBuffers;
-      const newTabs: Tab[] = [];
-      const newTerminals: Record<string, TerminalSession> = {};
-      const restoredBuffers: Record<string, string> = {};
-      const consumedBufferIds = new Set<string>();
-
-      try {
-        for (const ptab of pending) {
-          for (const id of collectLeafBufferIds(ptab.layout)) {
-            consumedBufferIds.add(id);
-          }
-          const mosaic = await buildMosaicFromLayout(
-            ptab.layout,
-            buffers,
-            async (cwd, buffer) => {
-              const effectiveCwd = cwd || project.path;
-              const s = get().settings;
-              let terminalId: string;
-              try {
-                terminalId = await spawnTerminal(
-                  effectiveCwd,
-                  s.autoCwdTracking,
-                  s.shellPath,
-                  s.shellArgs,
-                );
-                newTerminals[terminalId] = {
-                  id: terminalId,
-                  cwd: effectiveCwd,
-                };
-              } catch {
-                terminalId = await spawnTerminal(
-                  project.path,
-                  s.autoCwdTracking,
-                  s.shellPath,
-                  s.shellArgs,
-                );
-                newTerminals[terminalId] = {
-                  id: terminalId,
-                  cwd: project.path,
-                };
-              }
-              if (buffer) restoredBuffers[terminalId] = buffer;
-              return terminalId;
-            },
-          );
-
-          newTabs.push({
-            id: ptab.id,
-            title: ptab.title,
-            customTitle: ptab.customTitle,
-            mosaic,
-            focusedLeafId: restoredFocusLeaf(mosaic, ptab.focusedLeafIndex),
-            projectId,
-            hasUnread: false,
-            hasFailed: false,
-            broadcastInput: false,
-          });
-        }
-
+      const run = (async (): Promise<boolean> => {
         set((state) => {
-          const nextPendingBuffers = { ...state.pendingBuffers };
-          for (const id of consumedBufferIds) delete nextPendingBuffers[id];
-          return {
-            tabs: [...state.tabs, ...newTabs],
-            terminals: { ...state.terminals, ...newTerminals },
-            restoredBuffers: { ...state.restoredBuffers, ...restoredBuffers },
-            pendingBuffers: nextPendingBuffers,
-          };
+          const next = { ...state.pendingProjectRestores };
+          delete next[projectId];
+          return { pendingProjectRestores: next };
         });
-      } catch (e) {
-        // Restoring a stashed layout couldn't spawn its terminals (the OS is
-        // out of PTYs). Kill whatever did spawn, put the pending entry back so
-        // the layout survives for a later retry, and surface the error instead
-        // of crashing the activation. Buffers weren't consumed yet (that set
-        // only runs on success), so they stay intact.
-        for (const id of Object.keys(newTerminals)) await killTerminal(id);
-        set((state) => ({
-          pendingProjectRestores: {
-            ...state.pendingProjectRestores,
-            [projectId]: pending,
-          },
-        }));
-        get().showError(spawnErrorMessage(e));
-        return;
+
+        const buffers = get().pendingBuffers;
+        const newTabs: Tab[] = [];
+        const newTerminals: Record<string, TerminalSession> = {};
+        const restoredBuffers: Record<string, string> = {};
+        const consumedBufferIds = new Set<string>();
+
+        try {
+          for (const ptab of pending) {
+            for (const id of collectLeafBufferIds(ptab.layout)) {
+              consumedBufferIds.add(id);
+            }
+            const mosaic = await buildMosaicFromLayout(
+              ptab.layout,
+              buffers,
+              async (cwd, buffer) => {
+                const effectiveCwd = cwd || project.path;
+                const s = get().settings;
+                let terminalId: string;
+                try {
+                  terminalId = await spawnTerminal(
+                    effectiveCwd,
+                    s.autoCwdTracking,
+                    s.shellPath,
+                    s.shellArgs,
+                  );
+                  newTerminals[terminalId] = {
+                    id: terminalId,
+                    cwd: effectiveCwd,
+                  };
+                } catch {
+                  terminalId = await spawnTerminal(
+                    project.path,
+                    s.autoCwdTracking,
+                    s.shellPath,
+                    s.shellArgs,
+                  );
+                  newTerminals[terminalId] = {
+                    id: terminalId,
+                    cwd: project.path,
+                  };
+                }
+                if (buffer) restoredBuffers[terminalId] = buffer;
+                return terminalId;
+              },
+            );
+
+            newTabs.push({
+              id: ptab.id,
+              title: ptab.title,
+              customTitle: ptab.customTitle,
+              mosaic,
+              focusedLeafId: restoredFocusLeaf(mosaic, ptab.focusedLeafIndex),
+              projectId,
+              hasUnread: false,
+              hasFailed: false,
+              broadcastInput: false,
+            });
+          }
+
+          // The project was removed while its shells were spawning: don't
+          // attach tabs to a project that no longer exists.
+          if (!get().projects.some((p) => p.id === projectId)) {
+            for (const id of Object.keys(newTerminals)) await killTerminal(id);
+            set((state) => {
+              const nextPendingBuffers = { ...state.pendingBuffers };
+              for (const id of consumedBufferIds) delete nextPendingBuffers[id];
+              return { pendingBuffers: nextPendingBuffers };
+            });
+            return false;
+          }
+          set((state) => {
+            const nextPendingBuffers = { ...state.pendingBuffers };
+            for (const id of consumedBufferIds) delete nextPendingBuffers[id];
+            return {
+              tabs: [...state.tabs, ...newTabs],
+              terminals: { ...state.terminals, ...newTerminals },
+              restoredBuffers: { ...state.restoredBuffers, ...restoredBuffers },
+              pendingBuffers: nextPendingBuffers,
+            };
+          });
+          return true;
+        } catch (e) {
+          // Restoring a stashed layout couldn't spawn its terminals (the OS is
+          // out of PTYs). Kill whatever did spawn, put the pending entry back so
+          // the layout survives for a later retry, and surface the error instead
+          // of crashing the activation. Buffers weren't consumed yet (that set
+          // only runs on success), so they stay intact.
+          for (const id of Object.keys(newTerminals)) await killTerminal(id);
+          set((state) => ({
+            pendingProjectRestores: {
+              ...state.pendingProjectRestores,
+              [projectId]: pending,
+            },
+          }));
+          get().showError(spawnErrorMessage(e));
+          return false;
+        }
+      })();
+      projectRestoresInFlight.set(projectId, run);
+      let ok: boolean;
+      try {
+        ok = await run;
+      } finally {
+        projectRestoresInFlight.delete(projectId);
       }
+      if (!ok) return;
+    } else {
+      const inFlight = projectRestoresInFlight.get(projectId);
+      if (inFlight && !(await inFlight)) return;
     }
+
+    // Superseded by a later activation, or removed meanwhile.
+    if (mySeq !== projectActivationSeq) return;
+    if (!get().projects.some((p) => p.id === projectId)) return;
 
     set({ activeProjectId: projectId });
 

@@ -104,6 +104,14 @@ export function isValidBinding(v: unknown): v is Binding {
   return true;
 }
 
+/** A binding the app may own: it needs Cmd/Ctrl/Alt (Shift alone doesn't
+ * count) unless it's a function key. A bare "t" or Shift+T would be eaten by
+ * the capture-phase dispatcher everywhere — terminal, search, rename fields. */
+export function isUsableBinding(b: Binding): boolean {
+  if (b.meta || b.ctrl || b.alt) return true;
+  return /^F([1-9]|1\d|2[0-4])$/.test(b.key);
+}
+
 /** Stable string key for equality / conflict grouping. */
 export function bindingKey(b: Binding): string {
   return `${b.meta ? "M" : ""}${b.ctrl ? "C" : ""}${b.alt ? "A" : ""}${

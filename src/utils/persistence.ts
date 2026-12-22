@@ -1,5 +1,8 @@
 import { load, type Store } from "@tauri-apps/plugin-store";
-import type { PersistedSession } from "./sessionSerialize";
+import {
+  normalizePersistedSession,
+  type PersistedSession,
+} from "./sessionSerialize";
 import { IS_SCRATCH, WINDOW_CONTEXT } from "./windowContext";
 
 const CONFIG_FILE = "shellboard.json";
@@ -100,8 +103,9 @@ export async function saveSettings<T>(settings: T): Promise<void> {
 
 export async function loadSession(): Promise<PersistedSession | null> {
   const store = await getSessionStore();
-  const value = await store.get<PersistedSession>(KEY_SESSION);
-  return value ?? null;
+  // Normalized here so every consumer (main restore, scratch boot) gets a
+  // well-formed session even from an old or damaged file.
+  return normalizePersistedSession(await store.get<unknown>(KEY_SESSION));
 }
 
 export async function saveSession(session: PersistedSession): Promise<void> {
@@ -111,8 +115,10 @@ export async function saveSession(session: PersistedSession): Promise<void> {
 
 export async function loadBuffers(): Promise<Record<string, string>> {
   const store = await getBuffersStore();
-  const value = await store.get<Record<string, string>>(KEY_BUFFERS);
-  return value ?? {};
+  const value = await store.get<unknown>(KEY_BUFFERS);
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, string>)
+    : {};
 }
 
 export async function saveBuffers(
