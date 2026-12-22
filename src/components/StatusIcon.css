@@ -53,8 +53,14 @@
   background: var(--status-failed);
 }
 
+/* Plain activity: orange on tabs, accent in the sidebar. */
 .status-icon--unread {
-  background: var(--muted);
+  background: var(--orange);
+}
+
+.status-icon--unread.project-row__status,
+.status-icon--unread.group-header__status {
+  background: var(--accent);
 }
 
 @keyframes spin {
