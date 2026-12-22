@@ -450,6 +450,11 @@ fn default_shell(
         cmd.env("SHELLBOARD_PANE_ID", pane_id);
         cmd.env("SHELLBOARD_AGENT_PORT", server.port.to_string());
         cmd.env("SHELLBOARD_AGENT_TOKEN", &server.token);
+    } else {
+        // Never pass on stale values inherited from another Shellboard.
+        cmd.env_remove("SHELLBOARD_PANE_ID");
+        cmd.env_remove("SHELLBOARD_AGENT_PORT");
+        cmd.env_remove("SHELLBOARD_AGENT_TOKEN");
     }
 
     let resolved_cwd = cwd.or_else(default_home);

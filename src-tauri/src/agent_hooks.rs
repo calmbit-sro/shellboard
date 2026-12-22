@@ -45,7 +45,9 @@ const TOOL_EVENTS: &[&str] = &["PreToolUse", "PostToolUse", "PermissionRequest"]
 
 const HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Managed by Shellboard (agent status). Rewritten on start; do not edit.
-if [ -z "${SHELLBOARD_PANE_ID-}" ] || [ -z "${SHELLBOARD_AGENT_PORT-}" ] || [ -z "${SHELLBOARD_AGENT_TOKEN-}" ]; then
+# The variables are inherited by apps started from a pane (VS Code, tmux, other
+# terminals); those set their own TERM_PROGRAM and must stay quiet.
+if [ "${TERM_PROGRAM-}" != Shellboard ] || [ -z "${SHELLBOARD_PANE_ID-}" ] || [ -z "${SHELLBOARD_AGENT_PORT-}" ] || [ -z "${SHELLBOARD_AGENT_TOKEN-}" ]; then
   cat >/dev/null 2>&1; exit 0
 fi
 curl -s -m 2 -o /dev/null -X POST --data-binary @- \
@@ -225,7 +227,7 @@ fn write_atomic(path: &Path, contents: &str, permissions: Option<fs::Permissions
     result
 }
 
-/// Applies `f` to the JSON file at `path` (`{}` if missing) and writes it back
+/// Applies `f` to the JSON file at `path` (`{}` if missing or blank) and writes it back
 /// only if `f` reports a change. A file we cannot parse is never touched.
 fn apply_to_file(path: &Path, f: impl FnOnce(&mut Value) -> bool) -> Result<bool, String> {
     let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -239,7 +241,11 @@ fn apply_to_file(path: &Path, f: impl FnOnce(&mut Value) -> bool) -> Result<bool
     let mut doc = match &target {
         Some(target) => {
             let bytes = fs::read(target).map_err(|e| fail(&e))?;
-            serde_json::from_slice(&bytes).map_err(|e| fail(&e))?
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                Value::Object(Map::new())
+            } else {
+                serde_json::from_slice(&bytes).map_err(|e| fail(&e))?
+            }
         }
         None => Value::Object(Map::new()),
     };
@@ -532,6 +538,17 @@ mod tests {
     }
 
     #[test]
+    fn blank_file_is_an_empty_object() {
+        let dir = TempDir::new();
+        let path = dir.0.join("settings.json");
+        for bytes in ["", " \n\t\r\n"] {
+            fs::write(&path, bytes).unwrap();
+            assert!(apply_to_file(&path, |doc| install_into(doc, &["Stop"], CMD)).unwrap());
+            assert_eq!(read_json(&path), json!({ "hooks": { "Stop": [group(CMD)] } }));
+        }
+    }
+
+    #[test]
     fn writes_atomically_and_backs_up_once() {
         let dir = TempDir::new();
         let path = dir.0.join("settings.json");
@@ -622,6 +639,44 @@ mod tests {
         let results = install_all(&dir.0, &dir.0.join("hook.sh"));
         assert_eq!(statuses(&results), [("claude", "error"), ("codex", "installed")]);
         assert!(results[0].message.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_posts_only_from_a_shellboard_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let dir = TempDir::new();
+        let script = dir.0.join("hook.sh");
+        write_script(&script).unwrap();
+        // A stand-in curl that only records that it was called.
+        let curl = dir.0.join("curl");
+        let called = dir.0.join("called");
+        fs::write(&curl, "#!/bin/sh\ncat >/dev/null\n: > \"${0%/*}/called\"\n").unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        for (term_program, posts) in [(None, false), (Some("vscode"), false), (Some("Shellboard"), true)] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg(&script)
+                .arg("claude")
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+                .env("SHELLBOARD_PANE_ID", "pane")
+                .env("SHELLBOARD_AGENT_PORT", "1")
+                .env("SHELLBOARD_AGENT_TOKEN", "token")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            if let Some(value) = term_program {
+                command.env("TERM_PROGRAM", value);
+            }
+            let mut child = command.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(b"{}").unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{term_program:?}");
+            assert!(output.stdout.is_empty(), "{term_program:?}");
+            assert_eq!(called.exists(), posts, "{term_program:?}");
+        }
     }
 
     #[cfg(unix)]
