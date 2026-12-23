@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] — 2026-12-23
+
+New: the sidebar and tab bar show what Claude Code and Codex are doing in
+each terminal (turn on "Show agent status" in Settings; macOS and Linux), and the
+clipboard prompt shows what a program wants to copy. Plus a large batch of
+fixes: zsh keeps its history and config with shell integration on, closing
+and splitting panels no longer leaves stray shells, Shellboard's `git status`
+no longer gets in the way of your own git commands, and huge output can't
+swamp the app. Nothing to do on upgrade.
+
 ### Added
 
 - **Agent status in the sidebar and tab bar for Claude Code and Codex, with notifications.**
