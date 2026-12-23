@@ -15,6 +15,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Saved tabs and layouts survive a quick quit.** Quitting (or a scratch
+  window quitting the app) while the session was still loading saved an
+  empty session over the real one; a damaged or incomplete `session.json`
+  also lost every tab instead of only the broken ones.
+- **Closing and splitting panels can't leave stray terminals.** Two panels
+  exiting at once could leave a dead panel in the tab; holding Cmd+D could
+  leave a shell running outside any tab; a double Cmd+W added duplicate
+  entries to the reopen list and an extra tab; removing a project could
+  start a new shell in it.
+- **Switching projects while the session restores** no longer opens an extra
+  tab or jumps back to the restoring project.
+- **Shellboard no longer breaks your git commands.** Its periodic
+  `git status` took `.git/index.lock`, so a `git commit` or rebase in the
+  terminal could fail with "index.lock exists"; it also ran a repository's
+  configured fsmonitor hook. It now takes no lock, skips fsmonitor, and
+  gives up after 10 s on a slow drive.
+- **Confirming a tab rename without changing it** no longer stops the tab
+  from following `cd`.
+- **Number fields in Settings accept any value while typing** — a font size
+  of 16 or a scrollback of 2000 could not be typed before.
+- **A shortcut without ⌘/Ctrl/Alt can't be recorded** (F-keys excepted); a
+  single letter made that letter impossible to type anywhere in the app.
+- **A light app appearance no longer resets the saved terminal theme** at
+  startup.
 - **zsh history and config with shell integration on.** zsh in Shellboard
   saved its history to a temporary folder instead of `~/.zsh_history` (on
   macOS), skipped `~/.zlogin`, ignored a `ZDOTDIR` set in `~/.zshenv`
@@ -43,7 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   search uses what was typed, not the previous results; a release candidate
   is offered the final release; turning off update checks hides the update
   badge; notifications allowed later in system settings work without a
-  restart.
+  restart; jumping to a global search result moves the focus ring to that
+  panel; pressing Enter twice no longer adds a project twice; the command
+  palette shows the right shortcuts for next/previous tab; the About links
+  point to the current repository; "Running Apps…" has a default shortcut
+  (Cmd/Ctrl+Shift+R).
 
 ## [2.7.2] — 2026-12-10
 
