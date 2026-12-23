@@ -396,7 +396,9 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
       xterm.parser.registerOscHandler(52, (data) => {
         const text = decodeOsc52(data);
         if (text !== null) {
-          useAppStore.getState().requestTerminalClipboardWrite(text);
+          useAppStore
+            .getState()
+            .requestTerminalClipboardWrite(text, terminalId);
         }
         return true;
       }),

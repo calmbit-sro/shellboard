@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Agent status in the sidebar and tab bar for Claude Code and Codex, with notifications.**
 - With shell integration on, a command that ran 5 s or longer and succeeded out of sight shows a green check on its tab.
+- The "Allow clipboard access?" prompt shows the text a program wants to copy and which terminal it runs in; "Allow" copies exactly that text.
 
 ### Fixed
 

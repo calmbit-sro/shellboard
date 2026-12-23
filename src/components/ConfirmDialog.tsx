@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Modal } from "./Modal";
 import "./ConfirmDialog.css";
 
@@ -11,6 +11,8 @@ type ConfirmDialogProps = {
   destructive?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
+  /** Extra content between the message and the buttons (e.g. a preview). */
+  children?: ReactNode;
 };
 
 export function ConfirmDialog({
@@ -22,6 +24,7 @@ export function ConfirmDialog({
   destructive = false,
   onConfirm,
   onCancel,
+  children,
 }: ConfirmDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
 
@@ -36,6 +39,7 @@ export function ConfirmDialog({
     <Modal open={open} onClose={onCancel} title={title} maxWidth={400}>
       <div className="confirm-dialog">
         <p className="confirm-dialog__message">{message}</p>
+        {children}
         <div className="confirm-dialog__actions">
           <button
             ref={cancelRef}

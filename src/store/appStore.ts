@@ -300,9 +300,11 @@ type AppState = {
    * the running-apps snapshot failed and the generic message is shown.
    * Session-only. */
   pendingWindowClose: RunningApp[] | null;
-  /** When non-null, App renders the "Allow clipboard access?" prompt; this is
-   * the OSC 52 text waiting on the answer (latest request wins). Session-only. */
-  pendingClipboardWrite: string | null;
+  /** When non-null, App renders the "Allow clipboard access?" prompt with a
+   * preview of this OSC 52 text and the terminal it came from. The first
+   * request is kept while the prompt is open, so "Allow" writes exactly what
+   * the preview shows. Session-only. */
+  pendingClipboardWrite: { text: string; terminalId: string } | null;
   /** Set after "Not now" so a program spamming OSC 52 (tmux copies on every
    * mouse selection) doesn't re-prompt until the next launch. Session-only. */
   clipboardPromptDismissed: boolean;
@@ -410,7 +412,7 @@ type AppState = {
   /** OSC 52 write from a terminal program. Honors
    * settings.terminalClipboardAccess: writes immediately, drops silently, or
    * stages the "Allow clipboard access?" prompt. */
-  requestTerminalClipboardWrite: (text: string) => void;
+  requestTerminalClipboardWrite: (text: string, terminalId: string) => void;
   /** Resolve the clipboard prompt: persist "allow" and write the staged text. */
   allowClipboardAccess: () => void;
   /** Dismiss the clipboard prompt: drop the staged text and stay quiet for the
@@ -1213,23 +1215,27 @@ export const useAppStore = create<AppState>()((set, get) => ({
   setPendingQuit: (v) => set({ pendingQuit: v }),
   cancelQuit: () => set({ pendingQuit: false }),
 
-  requestTerminalClipboardWrite: (text) => {
+  requestTerminalClipboardWrite: (text, terminalId) => {
     const mode = get().settings.terminalClipboardAccess;
     if (mode === "allow") {
       writeClipboard(text).catch(() => {
         /* clipboard unavailable — nothing sensible to do */
       });
-    } else if (mode === "ask" && !get().clipboardPromptDismissed) {
-      set({ pendingClipboardWrite: text });
+    } else if (
+      mode === "ask" &&
+      !get().clipboardPromptDismissed &&
+      get().pendingClipboardWrite === null
+    ) {
+      set({ pendingClipboardWrite: { text, terminalId } });
     }
     // "deny" (and "ask" after "Not now") drops the write silently.
   },
   allowClipboardAccess: () => {
-    const text = get().pendingClipboardWrite;
+    const pending = get().pendingClipboardWrite;
     set({ pendingClipboardWrite: null });
     void get().updateSettings({ terminalClipboardAccess: "allow" });
-    if (text !== null) {
-      writeClipboard(text).catch(() => {
+    if (pending !== null) {
+      writeClipboard(pending.text).catch(() => {
         /* clipboard unavailable */
       });
     }

@@ -54,3 +54,36 @@
 .confirm-dialog__btn--confirm.is-destructive:hover {
   filter: brightness(1.08);
 }
+
+.confirm-dialog__preview {
+  margin: -6px 0 18px;
+}
+
+.confirm-dialog__preview-source {
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+.confirm-dialog__preview-text {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 132px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--fg);
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  user-select: text;
+}
+
+.confirm-dialog__preview-more {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}

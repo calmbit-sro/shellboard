@@ -13,6 +13,7 @@ import { GlobalSearch } from "./components/GlobalSearch";
 import { RunningApps } from "./components/RunningApps";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { RecentSwitcher } from "./components/RecentSwitcher";
+import { ClipboardPreview } from "./components/ClipboardPreview";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { collectLeaves } from "./utils/mosaic";
 import {
@@ -745,12 +746,19 @@ function App() {
       <ConfirmDialog
         open={pendingClipboardWrite !== null}
         title="Allow clipboard access?"
-        message="A program running in this terminal wants to copy text to your clipboard. Allow programs in Shellboard terminals to write to the clipboard? You can change this later in Settings → Terminal."
+        message="A program running in a terminal wants to copy this text to your clipboard. Allow programs in Shellboard terminals to write to the clipboard? You can change this later in Settings → Terminal."
         confirmLabel="Allow"
         cancelLabel="Not now"
         onConfirm={allowClipboardAccess}
         onCancel={dismissClipboardPrompt}
-      />
+      >
+        {pendingClipboardWrite && (
+          <ClipboardPreview
+            text={pendingClipboardWrite.text}
+            terminalId={pendingClipboardWrite.terminalId}
+          />
+        )}
+      </ConfirmDialog>
       <RecentSwitcher />
       <ErrorToast />
     </div>
