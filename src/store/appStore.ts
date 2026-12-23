@@ -792,6 +792,14 @@ function bumpRecent(list: string[], id: string): string[] {
   return next.length > RECENT_CAP ? next.slice(0, RECENT_CAP) : next;
 }
 
+/** When each PTY was spawned, to tell a shell that died at startup. */
+const terminalSpawnedAt = new Map<string, number>();
+/** A shell that exits this soon after spawning is treated as broken. */
+const SHELL_DIED_AT_STARTUP_MS = 1000;
+/** Tabs closed because their shell died at startup: don't respawn a shell
+ * for them, it would fail the same way, over and over. */
+const noRespawnTabIds = new Set<string>();
+
 async function spawnTerminal(
   cwd: string,
   autoCwdTracking: boolean,
@@ -803,7 +811,7 @@ async function spawnTerminal(
   const args = trimmedArgs
     ? trimmedArgs.split(/\s+/).filter(Boolean)
     : null;
-  return await invoke<string>("spawn_pty", {
+  const id = await invoke<string>("spawn_pty", {
     cols: DEFAULT_COLS,
     rows: DEFAULT_ROWS,
     cwd,
@@ -811,6 +819,8 @@ async function spawnTerminal(
     shellPath: trimmedPath || null,
     shellArgs: args,
   });
+  terminalSpawnedAt.set(id, Date.now());
+  return id;
 }
 
 async function killTerminal(id: string): Promise<void> {
@@ -818,6 +828,7 @@ async function killTerminal(id: string): Promise<void> {
   // to release the terminal's cached serialized snapshot and agent timer.
   dropTerminalBuffer(id);
   cancelAgentSilenceTimer(id);
+  terminalSpawnedAt.delete(id);
   try {
     await invoke("kill_pty", { id });
   } catch {
@@ -1152,6 +1163,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
       get().showError(spawnErrorMessage(e));
       return false;
     }
+    // The project may have been removed while the shell spawned.
+    if (!get().projects.some((p) => p.id === projectId)) {
+      await killTerminal(terminalId);
+      return false;
+    }
     const tabId = uuid();
     const tabsInProject = get().tabs.filter(
       (t) => t.projectId === projectId,
@@ -1159,6 +1175,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const title = `${project.name} ${tabsInProject + 1}`;
 
     set((state) => ({
+      // Select the new tab only if its project is still the one shown: the
+      // user may have switched projects while the shell spawned.
+      ...(state.activeProjectId === projectId ? { activeTabId: tabId } : {}),
       tabs: [
         ...state.tabs,
         {
@@ -1173,7 +1192,6 @@ export const useAppStore = create<AppState>()((set, get) => ({
           broadcastInput: false,
         },
       ],
-      activeTabId: tabId,
       terminals: {
         ...state.terminals,
         [terminalId]: { id: terminalId, cwd },
@@ -1374,12 +1392,17 @@ export const useAppStore = create<AppState>()((set, get) => ({
         const project = get().projects.find((p) => p.id === tab.projectId);
         if (project?.autoCwdName) {
           await get().removeProject(tab.projectId);
+        } else if (noRespawnTabIds.has(tabId)) {
+          get().showError(
+            "The shell exited right after it started. Check the shell path and arguments in Settings.",
+          );
         } else if (project && tab.projectId === get().activeProjectId) {
           await get().addTab({ projectId: tab.projectId });
         }
       }
     } finally {
       closingTabIds.delete(tabId);
+      noRespawnTabIds.delete(tabId);
     }
   },
 
@@ -1764,9 +1787,14 @@ export const useAppStore = create<AppState>()((set, get) => ({
 
   handleTerminalExit: async (terminalId) => {
     cancelAgentSilenceTimer(terminalId);
+    const spawnedAt = terminalSpawnedAt.get(terminalId);
+    const diedAtStartup =
+      spawnedAt !== undefined &&
+      Date.now() - spawnedAt < SHELL_DIED_AT_STARTUP_MS;
     const result = detachLeaf(get, set, terminalId, "ifFocused");
     if (result.kind === "last") {
       // Last panel in tab — delegate to closeTab (handles last-tab auto-respawn).
+      if (diedAtStartup) noRespawnTabIds.add(result.tabId);
       await get().closeTab(result.tabId);
       return;
     }
@@ -2158,18 +2186,14 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const mySeq = ++projectActivationSeq;
 
     // Lazy restore: if this project's tabs were stashed at startup
-    // instead of being spawned eagerly, spawn them now. Eagerly clear the
-    // pending entry first so a concurrent activation can't double-spawn.
+    // instead of being spawned eagerly, spawn them now. The pending entry
+    // stays until the tabs land in state (same update), so a session save
+    // meanwhile still has the layout; projectRestoresInFlight keeps a
+    // concurrent activation from spawning it twice.
 
     const pending = get().pendingProjectRestores[projectId];
-    if (pending && pending.length > 0) {
+    if (pending && pending.length > 0 && !projectRestoresInFlight.has(projectId)) {
       const run = (async (): Promise<boolean> => {
-        set((state) => {
-          const next = { ...state.pendingProjectRestores };
-          delete next[projectId];
-          return { pendingProjectRestores: next };
-        });
-
         const buffers = get().pendingBuffers;
         const newTabs: Tab[] = [];
         const newTerminals: Record<string, TerminalSession> = {};
@@ -2236,14 +2260,22 @@ export const useAppStore = create<AppState>()((set, get) => ({
             set((state) => {
               const nextPendingBuffers = { ...state.pendingBuffers };
               for (const id of consumedBufferIds) delete nextPendingBuffers[id];
-              return { pendingBuffers: nextPendingBuffers };
+              const nextPending = { ...state.pendingProjectRestores };
+              delete nextPending[projectId];
+              return {
+                pendingBuffers: nextPendingBuffers,
+                pendingProjectRestores: nextPending,
+              };
             });
             return false;
           }
           set((state) => {
             const nextPendingBuffers = { ...state.pendingBuffers };
             for (const id of consumedBufferIds) delete nextPendingBuffers[id];
+            const nextPending = { ...state.pendingProjectRestores };
+            delete nextPending[projectId];
             return {
+              pendingProjectRestores: nextPending,
               tabs: [...state.tabs, ...newTabs],
               terminals: { ...state.terminals, ...newTerminals },
               restoredBuffers: { ...state.restoredBuffers, ...restoredBuffers },
@@ -2253,17 +2285,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
           return true;
         } catch (e) {
           // Restoring a stashed layout couldn't spawn its terminals (the OS is
-          // out of PTYs). Kill whatever did spawn, put the pending entry back so
-          // the layout survives for a later retry, and surface the error instead
-          // of crashing the activation. Buffers weren't consumed yet (that set
-          // only runs on success), so they stay intact.
+          // out of PTYs). Kill whatever did spawn and surface the error instead
+          // of crashing the activation. The pending entry and buffers were
+          // never cleared (that only happens on success), so the layout
+          // survives for a later retry.
           for (const id of Object.keys(newTerminals)) await killTerminal(id);
-          set((state) => ({
-            pendingProjectRestores: {
-              ...state.pendingProjectRestores,
-              [projectId]: pending,
-            },
-          }));
           get().showError(spawnErrorMessage(e));
           return false;
         }

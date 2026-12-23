@@ -18,6 +18,9 @@ use crate::pty::PtyManager;
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADERS: usize = 8 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+// The hook sends its headers at once. Without this, idle connections could
+// hold all MAX_CONNECTIONS slots for READ_TIMEOUT each and starve real hooks.
+const HEADER_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_CONNECTIONS: usize = 32;
 
 pub struct AgentServerInfo {
@@ -171,6 +174,7 @@ where
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut continued = false;
+    let header_deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
     loop {
         match parse_head(&buf) {
             Some(Ok(head)) => {
@@ -189,7 +193,14 @@ where
             None if buf.len() > MAX_HEADERS => break,
             None => {}
         }
-        let n = stream.read(&mut chunk).await?;
+        let n = if parse_head(&buf).is_none() {
+            match tokio::time::timeout_at(header_deadline, stream.read(&mut chunk)).await {
+                Ok(read) => read?,
+                Err(_) => break, // headers too slow: answered 400
+            }
+        } else {
+            stream.read(&mut chunk).await?
+        };
         if n == 0 {
             break;
         }
@@ -446,6 +457,18 @@ mod tests {
             .expect("must not wait for the body")
             .unwrap();
         assert!(matches!(parse_head(&buf), Some(Ok(h)) if !token_matches(h.token, "T")));
+    }
+
+    // A connection that never finishes its headers gives up its slot fast.
+    #[tokio::test]
+    async fn read_request_gives_up_on_slow_headers() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        client.write_all(b"POST /agent HTTP/1.1\r\n").await.unwrap();
+        let started = std::time::Instant::now();
+        let buf = read_request(&mut server, "T").await.unwrap();
+        assert!(started.elapsed() < READ_TIMEOUT);
+        assert!(parse_head(&buf).is_none());
+        drop(client);
     }
 
     #[test]

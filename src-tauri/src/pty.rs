@@ -34,6 +34,11 @@ struct Flow {
     attached: tokio::sync::Notify,
     unacked: AtomicUsize,
     acked: tokio::sync::Notify,
+    /// The session left the manager (panel closed, shell gone). A background
+    /// job can still hold the terminal open; its output then has no panel to
+    /// go to, so the emitter drops it instead of waiting for acks that never
+    /// come (which would throttle and finally block the job).
+    closed: AtomicBool,
 }
 
 /// Emits `pty://{id}/exit` at most once — the reader's EOF and the child
@@ -74,6 +79,9 @@ impl Drop for PtySession {
         // off the async worker pool. Reaping is the waiter thread's job, so
         // the shell never lingers as a zombie holding one of the finite PTY
         // slots (macOS caps ptmx at kern.tty.ptmx_max = 511).
+        self.flow.closed.store(true, Ordering::SeqCst);
+        self.flow.acked.notify_one();
+        self.flow.attached.notify_one();
         terminate_child(&self.killer, &self.exited, self.shell_pid);
     }
 }
@@ -1074,6 +1082,11 @@ pub async fn spawn_pty(
         // and a read that ends mid-glyph would otherwise emit `��`.
         let mut pending: Vec<u8> = Vec::new();
         while let Some(chunk) = rx.recv().await {
+            if flow.closed.load(Ordering::SeqCst) {
+                // Keep draining so a job holding the terminal never blocks.
+                pending.clear();
+                continue;
+            }
             pending.extend_from_slice(&chunk);
             // Drain whatever the reader already queued. Batching kicks in
             // exactly when output outpaces emission; an interactive keystroke
@@ -1102,7 +1115,9 @@ pub async fn spawn_pty(
             // Flow control: wait while the frontend is too far behind
             // (xterm parsing slower than the program writes).
             flow.unacked.fetch_add(1, Ordering::SeqCst);
-            while flow.unacked.load(Ordering::SeqCst) >= MAX_UNACKED_BATCHES {
+            while flow.unacked.load(Ordering::SeqCst) >= MAX_UNACKED_BATCHES
+                && !flow.closed.load(Ordering::SeqCst)
+            {
                 if tokio::time::timeout(ACK_TIMEOUT, flow.acked.notified())
                     .await
                     .is_err()
@@ -1115,7 +1130,7 @@ pub async fn spawn_pty(
         // buffered (an incomplete sequence will never complete now, so let
         // lossy substitute replacement chars), then notify the frontend that
         // this PTY has ended so it can remove the panel.
-        if !pending.is_empty() {
+        if !pending.is_empty() && !flow.closed.load(Ordering::SeqCst) {
             let data = String::from_utf8_lossy(&pending).to_string();
             let _ = app_for_emitter.emit(&data_event, PtyDataPayload { data });
         }
@@ -1124,6 +1139,7 @@ pub async fn spawn_pty(
 
     let app_for_reader = app.clone();
     let id_for_reader = id.clone();
+    let exit_for_reader = exit.clone();
     tokio::task::spawn_blocking(move || {
         let mut reader = reader;
         let mut buf = [0u8; 8192];
@@ -1140,6 +1156,17 @@ pub async fn spawn_pty(
         }
         // Close the channel so the emitter flushes and emits the exit event.
         drop(tx);
+        // Keep the session until the emitter has delivered that exit (it
+        // waits for attach_pty): removed earlier, a shell that died before
+        // its panel attached made attach_pty fail, and the panel sat out the
+        // whole ATTACH_TIMEOUT before closing. Bounded in case the emitter
+        // is gone.
+        let deadline = std::time::Instant::now() + ATTACH_TIMEOUT + EOF_AFTER_EXIT_GRACE;
+        while !exit_for_reader.fired.load(Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         // Reap the session ourselves instead of relying on the frontend's
         // kill_pty round-trip — if the exit event is missed (webview gone,
         // listener already torn down) the session would otherwise leak its

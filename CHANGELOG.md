@@ -25,7 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entries to the reopen list and an extra tab; removing a project could
   start a new shell in it.
 - **Switching projects while the session restores** no longer opens an extra
-  tab or jumps back to the restoring project.
+  tab or jumps back to the restoring project, and quitting while a project's
+  tabs are being restored no longer drops them from the saved session.
+- **A shell that fails right at startup no longer restarts in a loop.** When
+  the last tab's shell exits within a second (wrong shell path or
+  arguments), the tab closes and an error points to Settings.
 - **Shellboard no longer breaks your git commands.** Its periodic
   `git status` took `.git/index.lock`, so a `git commit` or rebase in the
   terminal could fail with "index.lock exists"; it also ran a repository's
