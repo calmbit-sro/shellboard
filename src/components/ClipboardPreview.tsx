@@ -5,10 +5,16 @@ import { cwdLabel } from "../utils/path";
 /** Enough to recognise the text; the full payload can be megabytes. */
 const PREVIEW_CHARS = 400;
 
-/** Control characters other than newline/tab would render as nothing (or
- * garble the layout); show them as a visible placeholder instead. */
+/** Characters that render as nothing or rearrange what's around them, so the
+ * preview could differ from what gets copied: C0/C1 controls (except newline
+ * and tab), bidi marks/overrides/isolates, zero-width and invisible format
+ * characters, soft hyphen. ZWJ/ZWNJ stay: emoji and some scripts need them. */
+const HIDDEN_CHARS =
+  /[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/g;
+
+/** Shows hidden characters as a visible placeholder. */
 function printable(text: string): string {
-  return text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "␣");
+  return text.replace(/\r\n?/g, "\n").replace(HIDDEN_CHARS, "␣");
 }
 
 type ClipboardPreviewProps = {

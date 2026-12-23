@@ -2033,8 +2033,13 @@ export const useAppStore = create<AppState>()((set, get) => ({
 
     if (!targetLeaf) {
       await get().setActiveProject(projectId);
+      // The activation may have been superseded (the user picked another
+      // project meanwhile): never send the command to another project's tab.
       const fresh = get();
-      const tab = fresh.tabs.find((t) => t.id === fresh.activeTabId);
+      if (fresh.activeProjectId !== projectId) return;
+      const tab = fresh.tabs.find(
+        (t) => t.id === fresh.activeTabId && t.projectId === projectId,
+      );
       targetLeaf = tab?.focusedLeafId ?? null;
     }
     if (!targetLeaf) return;

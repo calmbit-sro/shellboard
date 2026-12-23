@@ -375,10 +375,16 @@ fn osc7_wiring(shell_path: &str) -> (Vec<String>, Vec<(String, String)>) {
 _sb_dir="$ZDOTDIR"
 _sb_user="${SHELLBOARD_USER_ZDOTDIR:-$HOME}"
 if [[ "$_sb_user" != "$_sb_dir" && -f "$_sb_user/.zshenv" ]]; then
-  ZDOTDIR="$_sb_user"
+  # As in any terminal: ZDOTDIR is unset here unless the user had one, so
+  # `${ZDOTDIR:-~/.config/zsh}` / `: ${ZDOTDIR:=...}` in ~/.zshenv take effect.
+  if [[ -n "${SHELLBOARD_USER_ZDOTDIR-}" ]]; then
+    ZDOTDIR="$_sb_user"
+  else
+    unset ZDOTDIR
+  fi
   source "$_sb_user/.zshenv"
   # An XDG-style ~/.zshenv moves ZDOTDIR (e.g. ~/.config/zsh): follow it.
-  _sb_user="$ZDOTDIR"
+  _sb_user="${ZDOTDIR:-$HOME}"
   ZDOTDIR="$_sb_dir"
 fi
 "#;

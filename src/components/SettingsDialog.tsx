@@ -503,6 +503,21 @@ function Stepper({
     setDraft(null);
     if (!Number.isNaN(n) && clamp(n) !== value) onChange(clamp(n));
   }
+  // Closing the dialog (Escape, backdrop, close button) unmounts the input
+  // without a blur, and settings apply live — so commit a pending draft then.
+  const latest = useRef({ draft, value, min, max, onChange });
+  latest.current = { draft, value, min, max, onChange };
+  useEffect(
+    () => () => {
+      const { draft, value, min, max, onChange } = latest.current;
+      if (draft === null) return;
+      const n = parseInt(draft, 10);
+      if (Number.isNaN(n)) return;
+      const clamped = Math.max(min, Math.min(max, n));
+      if (clamped !== value) onChange(clamped);
+    },
+    [],
+  );
   // Chevrons step from what's shown — WebKit doesn't blur the input when a
   // button is clicked, so a pending draft would otherwise be ignored.
   function bump(delta: number) {

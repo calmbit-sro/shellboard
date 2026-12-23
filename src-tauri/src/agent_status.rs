@@ -13,10 +13,12 @@ use crate::pty::PtyManager;
 
 // Hook payloads carry the tool input: a PermissionRequest for a large Write
 // includes the whole file. 256 KB answered those with 413, so the "waiting"
-// state never showed. Localhost only, and bounded by READ_TIMEOUT.
+// state never showed. Only a request with the right token gets its body read
+// (see `read_request`), and at most MAX_CONNECTIONS are served at once.
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADERS: usize = 8 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONNECTIONS: usize = 32;
 
 pub struct AgentServerInfo {
     pub port: u16,
@@ -66,7 +68,6 @@ pub fn map_event(agent: &str, payload: &serde_json::Value) -> Option<AgentState>
 pub struct AgentRequest {
     pub pane: String,
     pub agent: String,
-    pub token: String,
     pub body: Vec<u8>,
 }
 
@@ -145,14 +146,25 @@ pub fn parse_request(buf: &[u8]) -> Result<AgentRequest, u16> {
     Ok(AgentRequest {
         pane: pane.to_string(),
         agent: agent.to_string(),
-        token: head.token.to_string(),
         body: body.to_vec(),
     })
 }
 
+/// Compares tokens without stopping at the first differing byte.
+fn token_matches(given: &str, expected: &str) -> bool {
+    given.len() == expected.len()
+        && given
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
 /// Reads until the request is complete, over the size limits, or the peer stops
-/// sending. Whatever is returned still has to pass `parse_request`.
-async fn read_request<S>(stream: &mut S) -> std::io::Result<Vec<u8>>
+/// sending. A request without the right token stops at its headers, so nobody
+/// without the token can make us buffer a body. Whatever is returned still has
+/// to pass `dispatch`.
+async fn read_request<S>(stream: &mut S, token: &str) -> std::io::Result<Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -162,7 +174,8 @@ where
     loop {
         match parse_head(&buf) {
             Some(Ok(head)) => {
-                if head.content_length > MAX_BODY
+                if !token_matches(head.token, token)
+                    || head.content_length > MAX_BODY
                     || buf.len() >= head.body_start + head.content_length
                 {
                     break;
@@ -198,13 +211,16 @@ fn status_line(status: u16) -> &'static str {
 
 /// Checks the request and forwards its event. Returns the status to answer with.
 fn dispatch(app: &AppHandle, buf: &[u8], token: &str) -> u16 {
+    // Checked first: `read_request` didn't read the body of such a request.
+    if let Some(Ok(head)) = parse_head(buf)
+        && !token_matches(head.token, token)
+    {
+        return 403;
+    }
     let request = match parse_request(buf) {
         Ok(request) => request,
         Err(status) => return status,
     };
-    if request.token != token {
-        return 403;
-    }
     if !app.state::<PtyManager>().has_session(&request.pane) {
         return 404;
     }
@@ -224,7 +240,7 @@ fn dispatch(app: &AppHandle, buf: &[u8], token: &str) -> u16 {
 }
 
 async fn handle(app: AppHandle, mut stream: TcpStream, token: &str) {
-    let Ok(Ok(buf)) = tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await else {
+    let Ok(Ok(buf)) = tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream, token)).await else {
         return;
     };
     let status = dispatch(&app, &buf, token);
@@ -259,6 +275,7 @@ pub fn start(app: AppHandle) {
         uuid::Uuid::new_v4().simple()
     );
     let info = SERVER.get_or_init(|| AgentServerInfo { port, token });
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     tauri::async_runtime::spawn(async move {
         // Needs the runtime context, hence in here.
         let listener = match TcpListener::from_std(listener) {
@@ -271,7 +288,16 @@ pub fn start(app: AppHandle) {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    tauri::async_runtime::spawn(handle(app.clone(), stream, &info.token));
+                    // Over the limit: close at once rather than queue.
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        handle(app, stream, &info.token).await;
+                        drop(slot);
+                    });
                 }
                 // e.g. out of file descriptors: back off instead of spinning.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -348,13 +374,11 @@ mod tests {
 
     #[test]
     fn parse_ok() {
-        let req = parse_request(
-            b"POST /agent?pane=abc&agent=claude HTTP/1.1\r\nHost: x\r\nx-shellboard-token: T\r\nContent-Length: 2\r\n\r\n{}",
-        )
-        .unwrap();
+        let buf: &[u8] = b"POST /agent?pane=abc&agent=claude HTTP/1.1\r\nHost: x\r\nx-shellboard-token: T\r\nContent-Length: 2\r\n\r\n{}";
+        let req = parse_request(buf).unwrap();
         assert_eq!(req.pane, "abc");
         assert_eq!(req.agent, "claude");
-        assert_eq!(req.token, "T");
+        assert!(matches!(parse_head(buf), Some(Ok(h)) if h.token == "T"));
         assert_eq!(req.body, b"{}");
     }
 
@@ -391,10 +415,10 @@ mod tests {
     #[tokio::test]
     async fn read_request_answers_expect_continue() {
         let (mut client, mut server) = tokio::io::duplex(1024);
-        let reader = tokio::spawn(async move { read_request(&mut server).await });
+        let reader = tokio::spawn(async move { read_request(&mut server, "T").await });
         client
             .write_all(
-                b"POST /agent?pane=a&agent=claude HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+                b"POST /agent?pane=a&agent=claude HTTP/1.1\r\nx-shellboard-token: T\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
             )
             .await
             .unwrap();
@@ -404,5 +428,31 @@ mod tests {
         client.write_all(b"{}").await.unwrap();
         let buf = reader.await.unwrap().unwrap();
         assert_eq!(parse_request(&buf).unwrap().body, b"{}");
+    }
+
+    // Without the token the body is never read: the reader returns at the
+    // headers although the client announced (and never sends) 10 MB.
+    #[tokio::test]
+    async fn read_request_stops_at_headers_without_token() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        client
+            .write_all(
+                b"POST /agent?pane=a&agent=claude HTTP/1.1\r\nx-shellboard-token: nope\r\nExpect: 100-continue\r\nContent-Length: 10000000\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let buf = tokio::time::timeout(Duration::from_secs(1), read_request(&mut server, "T"))
+            .await
+            .expect("must not wait for the body")
+            .unwrap();
+        assert!(matches!(parse_head(&buf), Some(Ok(h)) if !token_matches(h.token, "T")));
+    }
+
+    #[test]
+    fn token_comparison() {
+        assert!(token_matches("abc", "abc"));
+        assert!(!token_matches("abd", "abc"));
+        assert!(!token_matches("ab", "abc"));
+        assert!(!token_matches("", "abc"));
     }
 }
