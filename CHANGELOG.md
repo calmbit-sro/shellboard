@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.1] — 2026-12-27
+
+The agent status no longer shows a green check while Claude Code's background
+agents are still working. Nothing to do on upgrade.
+
 ### Fixed
 
 - **Agent status no longer says "finished" while Claude Code's background agents still run.** The terminal stays "working", and the notification comes once the agents have reported back and Claude is really done.
