@@ -62,7 +62,7 @@ OSC 7 cwd tracking (when `autoCwdTracking` is on) writes a shell-specific init f
 
 ### Agent status
 
-The sidebar and tab bar show what Claude Code / Codex is doing in each terminal (opt-in `agentStatus` setting, macOS and Linux only). `spawn_pty` sets `SHELLBOARD_PANE_ID`, `SHELLBOARD_AGENT_PORT` and `SHELLBOARD_AGENT_TOKEN`; the installed hooks (`src-tauri/src/agent_hooks.rs`) do nothing without them, and otherwise POST the hook JSON to a localhost endpoint (`src-tauri/src/agent_status.rs`) that maps it to a state and emits `agent://{id}/state`. Clearing rules and notifications live in the store (`setAgentState`), aggregation in `src/utils/agentStatus.ts`. Hooks are installed from the settings toggle and repaired on each main-window start.
+The sidebar and tab bar show what Claude Code / Codex is doing in each terminal (opt-in `agentStatus` setting, macOS and Linux only). `spawn_pty` sets `SHELLBOARD_PANE_ID`, `SHELLBOARD_AGENT_PORT` and `SHELLBOARD_AGENT_TOKEN`; the installed hooks (`src-tauri/src/agent_hooks.rs`) do nothing without them, and otherwise POST the hook JSON to a localhost endpoint (`src-tauri/src/agent_status.rs`) that maps it to a state and emits `agent://{id}/state`. A Claude `Stop` whose `background_tasks` lists a `subagent` or `workflow` means "working", not "done" (Claude resumes by itself and sends another `Stop`); `shell` and `monitor` tasks don't count, a dev server would never finish. That sets `agentBackground`, which lengthens the silence timeout and makes Esc keep the state. Clearing rules and notifications live in the store (`setAgentState`), aggregation in `src/utils/agentStatus.ts`. Hooks are installed from the settings toggle and repaired on each main-window start.
 
 ### Multi-window / scratch windows
 

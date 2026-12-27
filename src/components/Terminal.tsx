@@ -446,8 +446,10 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
         `agent://${terminalId}/state`,
         (event) => {
           if (disposed) return;
-          const { agent, state } = event.payload;
-          useAppStore.getState().setAgentState(terminalId, agent, state);
+          const { agent, state, background } = event.payload;
+          useAppStore
+            .getState()
+            .setAgentState(terminalId, agent, state, background);
         },
       );
       if (disposed) {
@@ -476,11 +478,16 @@ export function Terminal({ terminalId, isActive }: TerminalProps) {
             : [terminalId];
         const typed = isUserInput(data);
         for (const id of targets) {
-          const { activity, agent } = state.terminals[id] ?? {};
+          const { activity, agent, agentBackground } =
+            state.terminals[id] ?? {};
           // Agents fire no hook when Esc interrupts them, so drop the state
           // here. A lone "\x1b" is the Esc key, not the start of a sequence.
+          // It doesn't stop agents running in the background.
           if (data === "\x1b") {
-            if (activity === "working" || activity === "waiting") {
+            if (
+              (activity === "working" && !agentBackground) ||
+              activity === "waiting"
+            ) {
               state.clearAgentState(id);
             }
           } else if (typed && activity === "waiting" && agent) {

@@ -65,6 +65,9 @@ export type TerminalSession = {
   activity?: AgentState;
   /** The agent that set `activity`; absent for a shell command's "done". */
   agent?: AgentKind;
+  /** The agent ended its turn, but agents it started still run (`activity`
+   * stays "working"). */
+  agentBackground?: boolean;
 };
 
 export type Tab = {
@@ -491,6 +494,8 @@ type AppState = {
     terminalId: string,
     agent: AgentKind,
     state: AgentState | "none",
+    /** See `AgentStatePayload`; `null` keeps what is known. */
+    background?: boolean | null,
   ) => void;
   clearAgentState: (terminalId: string) => void;
   /** PTY output arrived: a `working` agent is still alive. */
@@ -877,6 +882,9 @@ function maybeWarnTerminalCount(
 /** A working agent TUI animates continuously, so this much silence means it
  * stopped without telling us (killed, crashed, interrupted). */
 const AGENT_SILENCE_MS = 60_000;
+/** While only background agents run, the TUI may sit still and hooks come just
+ * between their tool calls, which can take 10 minutes (Bash's max timeout). */
+const AGENT_BACKGROUND_SILENCE_MS = 15 * 60_000;
 /** One timer per terminal whose agent is `working`, and for no other. */
 const agentSilenceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -887,11 +895,13 @@ function cancelAgentSilenceTimer(terminalId: string): void {
 
 function armAgentSilenceTimer(terminalId: string): void {
   cancelAgentSilenceTimer(terminalId);
+  const background =
+    useAppStore.getState().terminals[terminalId]?.agentBackground;
   agentSilenceTimers.set(
     terminalId,
     setTimeout(() => {
       useAppStore.getState().clearAgentState(terminalId);
-    }, AGENT_SILENCE_MS),
+    }, background ? AGENT_BACKGROUND_SILENCE_MS : AGENT_SILENCE_MS),
   );
 }
 
@@ -2355,7 +2365,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     });
   },
 
-  setAgentState: (terminalId, agent, next) => {
+  setAgentState: (terminalId, agent, next, background = null) => {
     const state = get();
     const current = state.terminals[terminalId];
     if (!state.settings.agentStatus || !current) return;
@@ -2365,15 +2375,28 @@ export const useAppStore = create<AppState>()((set, get) => ({
       get().clearAgentState(terminalId);
       return;
     }
+    const agentBackground = background ?? current.agentBackground ?? false;
+    const changed =
+      current.activity !== next ||
+      current.agent !== agent ||
+      (current.agentBackground ?? false) !== agentBackground;
+    if (changed) {
+      set((s) => ({
+        terminals: {
+          ...s.terminals,
+          [terminalId]: {
+            ...s.terminals[terminalId],
+            activity: next,
+            agent,
+            agentBackground,
+          },
+        },
+      }));
+    }
+    // After the update: the timeout depends on `agentBackground`.
     if (next === "working") armAgentSilenceTimer(terminalId);
     else cancelAgentSilenceTimer(terminalId);
-    if (current.activity === next && current.agent === agent) return;
-    set((s) => ({
-      terminals: {
-        ...s.terminals,
-        [terminalId]: { ...s.terminals[terminalId], activity: next, agent },
-      },
-    }));
+    if (!changed) return;
     if (
       (next === "waiting" || next === "done") &&
       current.activity !== next &&
@@ -2399,7 +2422,12 @@ export const useAppStore = create<AppState>()((set, get) => ({
     set((state) => {
       const current = state.terminals[terminalId];
       if (!current || (!current.activity && !current.agent)) return state;
-      const { activity: _activity, agent: _agent, ...rest } = current;
+      const {
+        activity: _activity,
+        agent: _agent,
+        agentBackground: _background,
+        ...rest
+      } = current;
       return { terminals: { ...state.terminals, [terminalId]: rest } };
     });
   },

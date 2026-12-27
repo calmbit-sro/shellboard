@@ -53,6 +53,8 @@ pub fn map_event(agent: &str, payload: &serde_json::Value) -> Option<AgentState>
     match (agent, event) {
         ("claude" | "codex", "UserPromptSubmit" | "PreToolUse" | "PostToolUse") => Some(Working),
         ("claude" | "codex", "PermissionRequest") => Some(Waiting),
+        // The turn ended, but agents it started in the background still run.
+        ("claude", "Stop") if has_background_agents(payload) => Some(Working),
         ("claude" | "codex", "Stop") => Some(Done),
         ("claude", "ElicitationResult") => Some(Working),
         ("claude", "Elicitation") => Some(Waiting),
@@ -65,6 +67,26 @@ pub fn map_event(agent: &str, payload: &serde_json::Value) -> Option<AgentState>
         ("codex", "Interrupt" | "SessionStart") => Some(Clear),
         _ => None,
     }
+}
+
+/// Whether the main agent ended its turn but agents it started still run; it
+/// resumes by itself (`UserPromptSubmit`) when they report back. `None` for an
+/// event from inside a subagent, which doesn't tell if the main agent waits.
+fn background(payload: &serde_json::Value) -> Option<bool> {
+    if payload["agent_id"].is_string() {
+        return None;
+    }
+    Some(payload["hook_event_name"] == "Stop" && has_background_agents(payload))
+}
+
+/// `background_tasks` lists only what is in flight. Shells and monitors don't
+/// count: a dev server would keep the terminal "working" forever.
+fn has_background_agents(payload: &serde_json::Value) -> bool {
+    payload["background_tasks"].as_array().is_some_and(|tasks| {
+        tasks
+            .iter()
+            .any(|task| matches!(task["type"].as_str(), Some("subagent" | "workflow")))
+    })
 }
 
 #[derive(Debug)]
@@ -244,6 +266,7 @@ fn dispatch(app: &AppHandle, buf: &[u8], token: &str) -> u16 {
                 "agent": request.agent,
                 "state": state,
                 "event": payload["hook_event_name"],
+                "background": background(&payload),
             }),
         );
     }
@@ -359,6 +382,34 @@ mod tests {
         assert_eq!(event("claude", "SessionEnd"), Some(AgentState::Clear));
         assert_eq!(event("claude", "SomethingElse"), None);
         assert_eq!(map_event("claude", &json!({})), None);
+    }
+
+    // Payload shapes as sent by Claude Code 2.1.358.
+    #[test]
+    fn stop_with_agents_in_background_is_working() {
+        let stop = |tasks: serde_json::Value| {
+            json!({ "hook_event_name": "Stop", "background_tasks": tasks })
+        };
+        for kind in ["subagent", "workflow"] {
+            let payload = stop(json!([{ "id": "a", "type": kind, "status": "running" }]));
+            assert_eq!(map_event("claude", &payload), Some(AgentState::Working), "{kind}");
+            assert_eq!(background(&payload), Some(true), "{kind}");
+        }
+        // A dev server or a monitor may run forever: the turn is done.
+        for kind in ["shell", "monitor", "teammate"] {
+            let payload = stop(json!([{ "id": "a", "type": kind, "status": "running" }]));
+            assert_eq!(map_event("claude", &payload), Some(AgentState::Done), "{kind}");
+            assert_eq!(background(&payload), Some(false), "{kind}");
+        }
+        assert_eq!(map_event("claude", &stop(json!([]))), Some(AgentState::Done));
+    }
+
+    #[test]
+    fn subagent_events_say_nothing_about_background() {
+        let main = json!({ "hook_event_name": "PreToolUse" });
+        let sub = json!({ "hook_event_name": "PreToolUse", "agent_id": "a" });
+        assert_eq!(background(&main), Some(false));
+        assert_eq!(background(&sub), None);
     }
 
     #[test]

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agent status no longer says "finished" while Claude Code's background agents still run.** The terminal stays "working", and the notification comes once the agents have reported back and Claude is really done.
+
 ## [2.8.0] — 2026-12-23
 
 New: the sidebar and tab bar show what Claude Code and Codex are doing in

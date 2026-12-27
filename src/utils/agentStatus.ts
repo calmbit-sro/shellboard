@@ -10,6 +10,9 @@ export type AgentStatePayload = {
   agent: AgentKind;
   state: AgentState | "none";
   event: string;
+  /** The main agent ended its turn and waits for agents it started. `null`:
+   * the event came from a subagent and doesn't say. */
+  background: boolean | null;
 };
 
 const PRIORITY: Record<PanelStatus, number> = {
